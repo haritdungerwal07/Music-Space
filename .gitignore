@@ -1,0 +1,20 @@
+# Runtime SQLite database files
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/*.db-journal
+
+# Dependencies & logs
+node_modules/
+*.log
+npm-debug.log*
+
+# Environment & OS metadata
+.env
+.env.*
+.DS_Store
+Thumbs.db
+
+# Raw third-party font binaries (excluded per 1001Fonts FFP EULA clause against publishing font files)
+public/assets/DeathsHallows.otf
+public/assets/DeathsHallows.ttf

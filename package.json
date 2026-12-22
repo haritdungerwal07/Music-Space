@@ -1,0 +1,16 @@
+{
+  "name": "musicspace",
+  "version": "1.0.0",
+  "description": "Collaborative workspace for musicians and bands (SQLite MVP, monochrome light theme).",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "start": "node --no-warnings src/server.js",
+    "dev": "node --no-warnings --watch src/server.js",
+    "test": "node --no-warnings --test tests/*.test.js",
+    "seed": "node --no-warnings src/seed.js"
+  }
+}

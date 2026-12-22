@@ -1,0 +1,2337 @@
+import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  SESSION_COOKIE,
+  SESSION_TTL_MS,
+  buildSessionCookie,
+  clearSessionCookie,
+  generateId,
+  generateInviteCode,
+  generateToken,
+  hashPassword,
+  hashToken,
+  parseCookies,
+  verifyPassword,
+} from "./auth.js";
+import { serializeBand, serializePublicMusician, serializeSong, serializeUser } from "./db.js";
+import {
+  HttpError,
+  cleanHttpUrl,
+  cleanString,
+  cleanStringList,
+  isValidEmail,
+  parseIsoDate,
+  safeJsonArray,
+  slugify,
+} from "./validate.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PUBLIC_DIR = path.resolve(__dirname, "..", "public");
+
+const MIME_TYPES = {
+  ".html": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".webmanifest": "application/manifest+json; charset=utf-8",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".svg": "image/svg+xml",
+  ".ico": "image/x-icon",
+  ".otf": "font/otf",
+  ".ttf": "font/ttf",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+};
+
+function sendJson(res, status, data, headers = {}) {
+  const payload = JSON.stringify(data);
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "same-origin",
+    ...headers,
+  });
+  res.end(payload);
+}
+
+async function readJsonBody(req, maxBytes = 1024 * 256) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on("data", (chunk) => {
+      size += chunk.length;
+      if (size > maxBytes) {
+        reject(new HttpError(413, "Request payload is too large."));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      if (chunks.length === 0) return resolve({});
+      try {
+        const text = Buffer.concat(chunks).toString("utf8");
+        resolve(text ? JSON.parse(text) : {});
+      } catch {
+        reject(new HttpError(400, "Invalid JSON request body."));
+      }
+    });
+    req.on("error", () => reject(new HttpError(400, "Failed to read request body.")));
+  });
+}
+
+function getAuthContext(db, req) {
+  const cookies = parseCookies(req.headers.cookie);
+  const rawToken = cookies[SESSION_COOKIE];
+  if (!rawToken) return null;
+  const tokenHash = hashToken(rawToken);
+  const row = db
+    .prepare(
+      `
+      SELECT s.id AS session_id, s.expires_at, u.*
+      FROM sessions s
+      JOIN users u ON u.id = s.user_id
+      WHERE s.token_hash = ?
+    `
+    )
+    .get(tokenHash);
+  if (!row) return null;
+  if (new Date(row.expires_at).getTime() <= Date.now()) {
+    db.prepare("DELETE FROM sessions WHERE id = ?").run(row.session_id);
+    return null;
+  }
+  return { sessionId: row.session_id, user: row };
+}
+
+function createSession(db, userId) {
+  const token = generateToken(32);
+  const tokenHash = hashToken(token);
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + SESSION_TTL_MS).toISOString();
+  db.prepare(
+    "INSERT INTO sessions (id, user_id, token_hash, expires_at, created_at) VALUES (?, ?, ?, ?, ?)"
+  ).run(generateId(), userId, tokenHash, expiresAt, now.toISOString());
+  return token;
+}
+
+function requireAuth(db, req) {
+  const ctx = getAuthContext(db, req);
+  if (!ctx) {
+    throw new HttpError(401, "Please sign in to continue.");
+  }
+  return ctx;
+}
+
+function requireBandMember(db, userId, bandId) {
+  const band = db.prepare("SELECT * FROM bands WHERE id = ?").get(bandId);
+  if (!band) {
+    throw new HttpError(404, "Band not found.");
+  }
+  const membership = db
+    .prepare(
+      "SELECT * FROM band_memberships WHERE band_id = ? AND user_id = ? AND status = 'active'"
+    )
+    .get(bandId, userId);
+  if (!membership) {
+    throw new HttpError(403, "You do not have access to this band workspace.");
+  }
+  return { band, membership };
+}
+
+function isAdminRole(role) {
+  return role === "owner" || role === "admin";
+}
+
+function requireBandAdmin(db, userId, bandId) {
+  const { band, membership } = requireBandMember(db, userId, bandId);
+  if (!isAdminRole(membership.role)) {
+    throw new HttpError(403, "Only band administrators can perform this action.");
+  }
+  return { band, membership };
+}
+
+function notifyUser(db, userId, actorId, bandId, kind, title, body, link) {
+  if (!userId || userId === actorId) return;
+  db.prepare(
+    `
+    INSERT INTO notifications (id, user_id, actor_id, band_id, kind, title, body, link, read_at, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+  `
+  ).run(generateId(), userId, actorId || null, bandId || null, kind, title, body || "", link || "", new Date().toISOString());
+}
+
+function notifyBandMembers(db, bandId, actorId, kind, title, body, link) {
+  const members = db
+    .prepare("SELECT user_id FROM band_memberships WHERE band_id = ? AND status = 'active'")
+    .all(bandId);
+  for (const m of members) {
+    if (m.user_id !== actorId) {
+      notifyUser(db, m.user_id, actorId, bandId, kind, title, body, link);
+    }
+  }
+}
+
+function postSystemMessage(db, bandId, actorId, text, notifyTitle, link) {
+  const now = new Date().toISOString();
+  db.prepare(
+    `
+    INSERT INTO band_messages (id, band_id, sender_id, kind, body, created_at)
+    VALUES (?, ?, ?, 'system', ?, ?)
+  `
+  ).run(generateId(), bandId, actorId || null, text, now);
+  notifyBandMembers(db, bandId, actorId, "band_update", notifyTitle, text, link || `/bands/${bandId}?tab=chat`);
+}
+
+function getBandUnreadChatMap(db, userId) {
+  const rows = db
+    .prepare(
+      `
+      SELECT band_id, COUNT(*) AS c
+      FROM notifications
+      WHERE user_id = ? AND read_at IS NULL AND kind IN ('message', 'band_update') AND band_id IS NOT NULL
+      GROUP BY band_id
+    `
+    )
+    .all(userId);
+  const out = {};
+  for (const r of rows) out[r.band_id] = r.c;
+  return out;
+}
+
+function getConnectionState(db, meId, otherId) {
+  const accepted = db
+    .prepare(
+      `
+      SELECT 1 FROM follows
+      WHERE status = 'accepted'
+        AND ((follower_id = ? AND following_id = ?) OR (follower_id = ? AND following_id = ?))
+      LIMIT 1
+    `
+    )
+    .get(meId, otherId, otherId, meId);
+  if (accepted) return "connected";
+
+  const outgoing = db
+    .prepare("SELECT 1 FROM follows WHERE follower_id = ? AND following_id = ? AND status = 'pending'")
+    .get(meId, otherId);
+  if (outgoing) return "requested";
+
+  const incoming = db
+    .prepare("SELECT 1 FROM follows WHERE follower_id = ? AND following_id = ? AND status = 'pending'")
+    .get(otherId, meId);
+  if (incoming) return "incoming";
+
+  return "none";
+}
+
+function areConnected(db, userA, userB) {
+  return getConnectionState(db, userA, userB) === "connected";
+}
+
+function getDmSummaryCounts(db, userId) {
+  const dmUnread = db
+    .prepare("SELECT COUNT(*) AS c FROM direct_messages WHERE recipient_id = ? AND read_at IS NULL")
+    .get(userId).c;
+  const pendingRequests = db
+    .prepare("SELECT COUNT(*) AS c FROM follows WHERE following_id = ? AND status = 'pending'")
+    .get(userId).c;
+  return { dmUnread, pendingRequests };
+}
+
+function topicDisplayLabel(topic) {
+  if (topic === "gig") return "Gig / Performance";
+  if (topic === "practice") return "Practice";
+  return "";
+}
+
+function serializeDirectMessage(row) {
+  return {
+    id: row.id,
+    senderId: row.sender_id,
+    recipientId: row.recipient_id,
+    topic: row.topic || "general",
+    body: row.body,
+    readAt: row.read_at,
+    createdAt: row.created_at,
+  };
+}
+
+function computeMatchScore(me, meSongGenres, candidate) {
+  const reasons = [];
+  let score = 0;
+
+  const myGenres = new Set(safeJsonArray(me.genres).map((g) => g.toLowerCase()));
+  const mySongG = new Set(meSongGenres.map((g) => g.toLowerCase()));
+  const myInst = new Set(safeJsonArray(me.instruments).map((i) => i.toLowerCase()));
+
+  const candGenres = safeJsonArray(candidate.genres);
+  const candInst = safeJsonArray(candidate.instruments);
+
+  const sharedGenres = candGenres.filter((g) => myGenres.has(g.toLowerCase()));
+  const sharedSongGenres = candGenres.filter(
+    (g) => !myGenres.has(g.toLowerCase()) && mySongG.has(g.toLowerCase())
+  );
+  if (sharedGenres.length) {
+    score += sharedGenres.length * 4;
+    reasons.push(`Shared genre: ${sharedGenres.slice(0, 2).join(", ")}`);
+  }
+  if (sharedSongGenres.length) {
+    score += sharedSongGenres.length * 3;
+    reasons.push(`Matches your songs: ${sharedSongGenres.slice(0, 2).join(", ")}`);
+  }
+
+  const sameInst = candInst.filter((i) => myInst.has(i.toLowerCase()));
+  const compInst = candInst.filter((i) => !myInst.has(i.toLowerCase()));
+
+  // Complementary instruments are huge for band collaboration!
+  if ((sharedGenres.length || sharedSongGenres.length) && compInst.length) {
+    score += 3;
+    reasons.push(`Plays ${compInst.slice(0, 2).join(" & ")}`);
+  } else if (sameInst.length) {
+    score += sameInst.length * 2;
+    reasons.push(`Same instrument: ${sameInst.slice(0, 2).join(", ")}`);
+  }
+
+  if (
+    me.location &&
+    candidate.location &&
+    me.location.trim().toLowerCase() === candidate.location.trim().toLowerCase()
+  ) {
+    score += 2;
+    reasons.push(`Nearby (${candidate.location})`);
+  }
+
+  return { score, reasons: reasons.slice(0, 3) };
+}
+
+function getUserSongGenres(db, userId) {
+  return db
+    .prepare(
+      `
+      SELECT DISTINCT s.genre
+      FROM songs s
+      JOIN band_memberships bm ON bm.band_id = s.band_id
+      WHERE bm.user_id = ? AND bm.status = 'active' AND s.genre != ''
+    `
+    )
+    .all(userId)
+    .map((r) => r.genre);
+}
+
+function serializeBandMessage(row) {
+  return {
+    id: row.id,
+    bandId: row.band_id,
+    senderId: row.sender_id,
+    senderName: row.sender_name || "MusicSpace",
+    senderRole: row.sender_role || null,
+    kind: row.kind,
+    body: row.body,
+    createdAt: row.created_at,
+  };
+}
+
+function buildRehearsalPayload(db, rehearsalRow, currentUserId) {
+  const linkedSongs = db
+    .prepare(
+      `
+      SELECT s.*
+      FROM rehearsal_songs rs
+      JOIN songs s ON s.id = rs.song_id
+      WHERE rs.rehearsal_id = ?
+      ORDER BY s.title ASC
+    `
+    )
+    .all(rehearsalRow.id)
+    .map(serializeSong);
+
+  const members = db
+    .prepare(
+      `
+      SELECT u.id, u.display_name, u.instruments, bm.role,
+             COALESCE(a.response, 'pending') AS response,
+             a.updated_at AS responded_at
+      FROM band_memberships bm
+      JOIN users u ON u.id = bm.user_id
+      LEFT JOIN attendance a ON a.rehearsal_id = ? AND a.user_id = bm.user_id
+      WHERE bm.band_id = ? AND bm.status = 'active'
+      ORDER BY
+        CASE bm.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END,
+        u.display_name ASC
+    `
+    )
+    .all(rehearsalRow.id, rehearsalRow.band_id);
+
+  const totals = { attending: 0, unavailable: 0, pending: 0 };
+  let myResponse = "pending";
+  const responses = members.map((m) => {
+    const r = m.response || "pending";
+    if (r === "attending") totals.attending += 1;
+    else if (r === "unavailable") totals.unavailable += 1;
+    else totals.pending += 1;
+    if (m.id === currentUserId) myResponse = r;
+    let instruments = [];
+    try {
+      instruments = JSON.parse(m.instruments || "[]");
+    } catch {
+      instruments = [];
+    }
+    return {
+      userId: m.id,
+      displayName: m.display_name,
+      role: m.role,
+      instruments,
+      response: r,
+      respondedAt: m.responded_at || null,
+    };
+  });
+
+  return {
+    id: rehearsalRow.id,
+    bandId: rehearsalRow.band_id,
+    title: rehearsalRow.title,
+    startsAt: rehearsalRow.starts_at,
+    endsAt: rehearsalRow.ends_at,
+    location: rehearsalRow.location,
+    notes: rehearsalRow.notes,
+    status: rehearsalRow.status,
+    createdBy: rehearsalRow.created_by,
+    createdAt: rehearsalRow.created_at,
+    updatedAt: rehearsalRow.updated_at,
+    songs: linkedSongs,
+    myResponse,
+    totals,
+    responses,
+  };
+}
+
+function getInvitationState(inv) {
+  if (!inv) return { valid: false, reason: "This invitation code does not exist." };
+  if (inv.revoked_at) return { valid: false, reason: "This invitation has been revoked by a band administrator." };
+  if (new Date(inv.expires_at).getTime() <= Date.now()) {
+    return { valid: false, reason: "This invitation has expired." };
+  }
+  if (inv.max_uses !== null && inv.used_count >= inv.max_uses) {
+    return { valid: false, reason: "This invitation has reached its maximum number of uses." };
+  }
+  return { valid: true, reason: null };
+}
+
+function uniqueBandSlug(db, name) {
+  const base = slugify(name);
+  let candidate = base;
+  let n = 2;
+  while (db.prepare("SELECT 1 FROM bands WHERE slug = ?").get(candidate)) {
+    candidate = `${base}-${n}`;
+    n += 1;
+  }
+  return candidate;
+}
+
+function checkSameOrigin(req) {
+  const method = req.method || "GET";
+  if (method === "GET" || method === "HEAD" || method === "OPTIONS") return;
+  const origin = req.headers.origin;
+  if (!origin) return;
+  const host = req.headers.host;
+  if (!host) return;
+  try {
+    const o = new URL(origin);
+    if (o.host !== host) {
+      throw new HttpError(403, "Cross-origin request rejected.");
+    }
+  } catch (e) {
+    if (e instanceof HttpError) throw e;
+    throw new HttpError(403, "Invalid request origin.");
+  }
+}
+
+export function createApp(db) {
+  const server = http.createServer(async (req, res) => {
+    try {
+      const reqUrl = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+      const pathname = decodeURIComponent(reqUrl.pathname);
+      const method = req.method || "GET";
+
+      if (pathname.startsWith("/api/")) {
+        checkSameOrigin(req);
+        await handleApi(db, req, res, method, pathname, reqUrl.searchParams);
+        return;
+      }
+
+      serveStatic(res, pathname);
+    } catch (err) {
+      if (err instanceof HttpError) {
+        sendJson(res, err.status, {
+          error: err.message,
+          ...(err.fieldErrors ? { fieldErrors: err.fieldErrors } : {}),
+        });
+        return;
+      }
+      console.error("Unhandled server error:", err);
+      sendJson(res, 500, { error: "An unexpected server error occurred. Please try again." });
+    }
+  });
+  return server;
+}
+
+function serveStatic(res, pathname) {
+  // Normalize and prevent directory traversal
+  const rel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
+  const fullPath = path.resolve(PUBLIC_DIR, rel);
+  if (!fullPath.startsWith(PUBLIC_DIR)) {
+    res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+    res.end("Forbidden");
+    return;
+  }
+
+  let target = fullPath;
+  if (!fs.existsSync(target) || fs.statSync(target).isDirectory()) {
+    // Only fall back to SPA shell for non-asset routes
+    if (path.extname(rel)) {
+      res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Not found");
+      return;
+    }
+    target = path.join(PUBLIC_DIR, "index.html");
+  }
+
+  const ext = path.extname(target).toLowerCase();
+  const mime = MIME_TYPES[ext] || "application/octet-stream";
+  const isSw = path.basename(target) === "sw.js";
+  const cacheControl =
+    ext === ".html" || ext === ".js" || ext === ".css" || ext === ".webmanifest"
+      ? "no-cache"
+      : "public, max-age=3600";
+  res.writeHead(200, {
+    "Content-Type": mime,
+    "Cache-Control": cacheControl,
+    "X-Content-Type-Options": "nosniff",
+    ...(isSw ? { "Service-Worker-Allowed": "/" } : {}),
+  });
+  fs.createReadStream(target).pipe(res);
+}
+
+function matchRoute(pattern, pathname) {
+  const pParts = pattern.split("/");
+  const uParts = pathname.split("/");
+  if (pParts.length !== uParts.length) return null;
+  const params = {};
+  for (let i = 0; i < pParts.length; i++) {
+    if (pParts[i].startsWith(":")) {
+      params[pParts[i].slice(1)] = uParts[i];
+    } else if (pParts[i] !== uParts[i]) {
+      return null;
+    }
+  }
+  return params;
+}
+
+const MUSIC_CACHE = new Map();
+const MUSIC_CACHE_TTL_MS = 5 * 60 * 1000;
+const LYRICS_CACHE = new Map();
+const LYRICS_CACHE_TTL_MS = 15 * 60 * 1000;
+
+function parseSongInput(body) {
+  const title = cleanString(body.title, 140);
+  if (!title) {
+    throw new HttpError(400, "Song title is required.", { title: "Enter a song title." });
+  }
+  const artist = cleanString(body.artist, 140);
+  const album = cleanString(body.album, 140);
+  const songKey = cleanString(body.key, 24);
+  let bpm = null;
+  if (body.bpm !== "" && body.bpm !== null && body.bpm !== undefined) {
+    const parsedBpm = Number(body.bpm);
+    if (!Number.isFinite(parsedBpm) || parsedBpm < 20 || parsedBpm > 400) {
+      throw new HttpError(400, "BPM must be between 20 and 400.", {
+        bpm: "Enter a tempo between 20 and 400.",
+      });
+    }
+    bpm = Math.round(parsedBpm);
+  }
+  const genre = cleanString(body.genre, 50);
+  const difficulty = cleanString(body.difficulty, 20);
+  const notes = cleanString(body.notes, 1000);
+  const referenceUrl = cleanHttpUrl(body.referenceUrl, "referenceUrl");
+  const appleMusicUrl = cleanHttpUrl(body.appleMusicUrl, "appleMusicUrl");
+  const spotifyUrl = cleanHttpUrl(body.spotifyUrl, "spotifyUrl");
+  const youtubeMusicUrl = cleanHttpUrl(body.youtubeMusicUrl, "youtubeMusicUrl");
+  const artworkUrl = cleanHttpUrl(body.artworkUrl, "artworkUrl");
+  const previewUrl = cleanHttpUrl(body.previewUrl, "previewUrl");
+  const lyrics = cleanString(body.lyrics, 15000);
+  let lyricsOffset = null;
+  if (body.lyricsOffset !== null && body.lyricsOffset !== undefined && body.lyricsOffset !== "") {
+    const off = Number(body.lyricsOffset);
+    if (Number.isFinite(off)) {
+      lyricsOffset = Math.max(-600, Math.min(1800, Math.round(off * 100) / 100));
+    }
+  }
+
+  return {
+    title,
+    artist,
+    album,
+    songKey,
+    bpm,
+    genre,
+    difficulty,
+    notes,
+    referenceUrl,
+    appleMusicUrl,
+    spotifyUrl,
+    youtubeMusicUrl,
+    artworkUrl,
+    previewUrl,
+    lyrics,
+    lyricsOffset,
+  };
+}
+
+function insertSongRecord(db, bandId, userId, s) {
+  const id = generateId();
+  const now = new Date().toISOString();
+  db.prepare(
+    `
+    INSERT INTO songs (
+      id, band_id, title, artist, album, song_key, bpm, genre, difficulty, notes,
+      reference_url, apple_music_url, spotify_url, youtube_music_url, artwork_url, preview_url, lyrics, lyrics_offset,
+      created_by, created_at, updated_at
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `
+  ).run(
+    id,
+    bandId,
+    s.title,
+    s.artist,
+    s.album,
+    s.songKey,
+    s.bpm,
+    s.genre,
+    s.difficulty,
+    s.notes,
+    s.referenceUrl,
+    s.appleMusicUrl,
+    s.spotifyUrl,
+    s.youtubeMusicUrl,
+    s.artworkUrl,
+    s.previewUrl,
+    s.lyrics,
+    s.lyricsOffset,
+    userId,
+    now,
+    now
+  );
+  db.prepare("UPDATE bands SET updated_at = ? WHERE id = ?").run(now, bandId);
+  return db.prepare("SELECT * FROM songs WHERE id = ?").get(id);
+}
+
+async function searchInternetSongs(term) {
+  const cacheKey = term.toLowerCase();
+  const cached = MUSIC_CACHE.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.results;
+  }
+  const url = `https://itunes.apple.com/search?${new URLSearchParams({
+    term,
+    entity: "song",
+    limit: "12",
+  }).toString()}`;
+  const resp = await fetch(url, {
+    signal: AbortSignal.timeout(8000),
+    headers: { Accept: "application/json" },
+  });
+  if (!resp.ok) {
+    throw new HttpError(502, "Online music search is temporarily unavailable. Please try again.");
+  }
+  const payload = await resp.json();
+  const results = (Array.isArray(payload.results) ? payload.results : [])
+    .filter((t) => t && t.trackName)
+    .map((t) => {
+      const title = String(t.trackName || "").trim();
+      const artist = String(t.artistName || "").trim();
+      const query = encodeURIComponent([title, artist].filter(Boolean).join(" "));
+      return {
+        externalId: String(t.trackId || `${title}-${artist}`),
+        title,
+        artist,
+        album: String(t.collectionName || "").trim(),
+        genre: String(t.primaryGenreName || "").trim(),
+        durationMs: Number.isFinite(t.trackTimeMillis) ? t.trackTimeMillis : null,
+        artworkUrl: String(t.artworkUrl100 || "").replace("100x100bb", "200x200bb"),
+        previewUrl: String(t.previewUrl || ""),
+        appleMusicUrl:
+          String(t.trackViewUrl || "") || `https://music.apple.com/search?term=${query}`,
+        spotifyUrl: `https://open.spotify.com/search/${query}`,
+        youtubeMusicUrl: `https://music.youtube.com/search?q=${query}`,
+      };
+    });
+
+  if (MUSIC_CACHE.size > 100) MUSIC_CACHE.clear();
+  MUSIC_CACHE.set(cacheKey, { results, expiresAt: Date.now() + MUSIC_CACHE_TTL_MS });
+  return results;
+}
+
+async function fetchOnlineLyrics(title, artist, album) {
+  const cleanTitle = title.trim();
+  const cleanArtist = artist.replace(/^cover\s*[—–-]\s*/i, "").trim();
+  const cacheKey = `${cleanTitle.toLowerCase()}||${cleanArtist.toLowerCase()}`;
+  const cached = LYRICS_CACHE.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.data;
+  }
+
+  const headers = {
+    Accept: "application/json",
+    "User-Agent": "MusicSpace-MVP/1.0",
+  };
+
+  let match = null;
+  if (cleanTitle && cleanArtist) {
+    const params = new URLSearchParams({ track_name: cleanTitle, artist_name: cleanArtist });
+    if (album) params.set("album_name", album);
+    const resp = await fetch(`https://lrclib.net/api/get?${params.toString()}`, {
+      signal: AbortSignal.timeout(8000),
+      headers,
+    });
+    if (resp.ok) {
+      match = await resp.json();
+    } else if (resp.status !== 404 && resp.status !== 400) {
+      // Fall through to search
+      match = null;
+    }
+  }
+
+  if (!match || (!match.plainLyrics && !match.syncedLyrics && !match.instrumental)) {
+    const q = [cleanTitle, cleanArtist].filter(Boolean).join(" ");
+    const sResp = await fetch(
+      `https://lrclib.net/api/search?${new URLSearchParams({ q }).toString()}`,
+      { signal: AbortSignal.timeout(8000), headers }
+    );
+    if (sResp.ok) {
+      const list = await sResp.json();
+      if (Array.isArray(list) && list.length > 0) {
+        match =
+          list.find((item) => item.syncedLyrics) ||
+          list.find((item) => item.plainLyrics) ||
+          list.find((item) => item.instrumental) ||
+          null;
+      }
+    }
+  }
+
+  const data = match
+    ? {
+        found: Boolean(match.plainLyrics || match.syncedLyrics || match.instrumental),
+        instrumental: Boolean(match.instrumental),
+        plainLyrics: String(match.plainLyrics || ""),
+        syncedLyrics: String(match.syncedLyrics || ""),
+        trackName: String(match.trackName || cleanTitle),
+        artistName: String(match.artistName || cleanArtist),
+        source: "lrclib",
+      }
+    : {
+        found: false,
+        instrumental: false,
+        plainLyrics: "",
+        syncedLyrics: "",
+        source: "lrclib",
+      };
+
+  if (LYRICS_CACHE.size > 150) LYRICS_CACHE.clear();
+  LYRICS_CACHE.set(cacheKey, { data, expiresAt: Date.now() + LYRICS_CACHE_TTL_MS });
+  return data;
+}
+
+async function handleApi(db, req, res, method, pathname, query) {
+  let params;
+  // Health check
+  if (method === "GET" && pathname === "/api/health") {
+    return sendJson(res, 200, { ok: true, db: "sqlite" });
+  }
+
+  // --- ONLINE MUSIC CATALOG SEARCH (iTunes Search API proxy) ---
+  if (method === "GET" && pathname === "/api/music/search") {
+    requireAuth(db, req);
+    const q = cleanString(query.get("q"), 120);
+    if (q.length < 2) {
+      throw new HttpError(400, "Enter at least 2 characters to search songs online.");
+    }
+    try {
+      const results = await searchInternetSongs(q);
+      return sendJson(res, 200, { query: q, results });
+    } catch (e) {
+      if (e instanceof HttpError) throw e;
+      throw new HttpError(502, "Could not reach the online music catalog. Check your internet connection and try again.");
+    }
+  }
+
+  // --- ONLINE LYRICS LOOKUP (LRCLIB proxy) ---
+  if (method === "GET" && pathname === "/api/music/lyrics") {
+    requireAuth(db, req);
+    const title = cleanString(query.get("title"), 140);
+    const artist = cleanString(query.get("artist"), 140);
+    const album = cleanString(query.get("album"), 140);
+    if (!title) {
+      throw new HttpError(400, "Song title is required to fetch lyrics.");
+    }
+    try {
+      const lyrics = await fetchOnlineLyrics(title, artist, album);
+      return sendJson(res, 200, lyrics);
+    } catch {
+      return sendJson(res, 200, {
+        found: false,
+        instrumental: false,
+        plainLyrics: "",
+        syncedLyrics: "",
+        error: "Could not reach lyrics service right now.",
+      });
+    }
+  }
+
+  // --- AUTH ---
+  if (method === "POST" && pathname === "/api/auth/register") {
+    const body = await readJsonBody(req);
+    const email = cleanString(body.email, 160).toLowerCase();
+    const password = typeof body.password === "string" ? body.password : "";
+    const displayName = cleanString(body.displayName, 80);
+
+    const fieldErrors = {};
+    if (!displayName || displayName.length < 2) {
+      fieldErrors.displayName = "Display name must be at least 2 characters.";
+    }
+    if (!isValidEmail(email)) {
+      fieldErrors.email = "Please enter a valid email address.";
+    }
+    if (password.length < 8) {
+      fieldErrors.password = "Password must be at least 8 characters.";
+    }
+    if (Object.keys(fieldErrors).length > 0) {
+      throw new HttpError(400, "Please check the highlighted fields.", fieldErrors);
+    }
+
+    const exists = db.prepare("SELECT id FROM users WHERE email = ?").get(email);
+    if (exists) {
+      throw new HttpError(409, "An account with this email already exists.", {
+        email: "Email is already registered.",
+      });
+    }
+
+    const userId = generateId();
+    const now = new Date().toISOString();
+    const instruments = cleanStringList(body.instruments, 10, 32);
+    const genres = cleanStringList(body.genres, 10, 32);
+
+    db.prepare(
+      `
+      INSERT INTO users (id, email, password_hash, display_name, bio, instruments, genres, experience_level, location, interests, created_at, updated_at)
+      VALUES (?, ?, ?, ?, '', ?, ?, '', '', '[]', ?, ?)
+    `
+    ).run(
+      userId,
+      email,
+      hashPassword(password),
+      displayName,
+      JSON.stringify(instruments),
+      JSON.stringify(genres),
+      now,
+      now
+    );
+
+    const token = createSession(db, userId);
+    const userRow = db.prepare("SELECT * FROM users WHERE id = ?").get(userId);
+    return sendJson(
+      res,
+      201,
+      { user: serializeUser(userRow) },
+      { "Set-Cookie": buildSessionCookie(token) }
+    );
+  }
+
+  if (method === "POST" && pathname === "/api/auth/login") {
+    const body = await readJsonBody(req);
+    const email = cleanString(body.email, 160).toLowerCase();
+    const password = typeof body.password === "string" ? body.password : "";
+
+    const fieldErrors = {};
+    if (!isValidEmail(email)) fieldErrors.email = "Enter your email address.";
+    if (!password) fieldErrors.password = "Enter your password.";
+    if (Object.keys(fieldErrors).length > 0) {
+      throw new HttpError(400, "Please enter your email and password.", fieldErrors);
+    }
+
+    const userRow = db.prepare("SELECT * FROM users WHERE email = ?").get(email);
+    if (!userRow || !verifyPassword(password, userRow.password_hash)) {
+      throw new HttpError(401, "Invalid email or password.");
+    }
+
+    const token = createSession(db, userRow.id);
+    return sendJson(
+      res,
+      200,
+      { user: serializeUser(userRow) },
+      { "Set-Cookie": buildSessionCookie(token) }
+    );
+  }
+
+  if (method === "POST" && pathname === "/api/auth/logout") {
+    const ctx = getAuthContext(db, req);
+    if (ctx) {
+      db.prepare("DELETE FROM sessions WHERE id = ?").run(ctx.sessionId);
+    }
+    return sendJson(res, 200, { ok: true }, { "Set-Cookie": clearSessionCookie() });
+  }
+
+  if (method === "GET" && pathname === "/api/auth/me") {
+    const ctx = getAuthContext(db, req);
+    if (!ctx) return sendJson(res, 200, { user: null });
+    return sendJson(res, 200, { user: serializeUser(ctx.user) });
+  }
+
+  // --- PROFILE ---
+  if (method === "PUT" && pathname === "/api/profile") {
+    const { user } = requireAuth(db, req);
+    const body = await readJsonBody(req);
+
+    const displayName = cleanString(body.displayName, 80);
+    if (!displayName || displayName.length < 2) {
+      throw new HttpError(400, "Display name must be at least 2 characters.", {
+        displayName: "Enter at least 2 characters.",
+      });
+    }
+    const bio = cleanString(body.bio, 600);
+    const instruments = cleanStringList(body.instruments, 15, 40);
+    const genres = cleanStringList(body.genres, 15, 40);
+    const experienceLevel = cleanString(body.experienceLevel, 40);
+    const allowedLevels = new Set(["", "Beginner", "Intermediate", "Advanced", "Professional"]);
+    if (!allowedLevels.has(experienceLevel)) {
+      throw new HttpError(400, "Invalid experience level.", {
+        experienceLevel: "Select a valid experience level.",
+      });
+    }
+    const location = cleanString(body.location, 100);
+    const interests = cleanStringList(body.interests, 15, 40);
+    const isDiscoverable = body.isDiscoverable === undefined ? (user.is_discoverable === undefined ? 1 : user.is_discoverable) : body.isDiscoverable ? 1 : 0;
+    const now = new Date().toISOString();
+
+    db.prepare(
+      `
+      UPDATE users
+      SET display_name = ?, bio = ?, instruments = ?, genres = ?, experience_level = ?, location = ?, interests = ?, is_discoverable = ?, updated_at = ?
+      WHERE id = ?
+    `
+    ).run(
+      displayName,
+      bio,
+      JSON.stringify(instruments),
+      JSON.stringify(genres),
+      experienceLevel,
+      location,
+      JSON.stringify(interests),
+      isDiscoverable,
+      now,
+      user.id
+    );
+    const updated = db.prepare("SELECT * FROM users WHERE id = ?").get(user.id);
+    return sendJson(res, 200, { user: serializeUser(updated) });
+  }
+
+  // --- DISCOVER MUSICIANS & FOLLOWS ---
+  if (method === "GET" && pathname === "/api/musicians") {
+    const { user } = requireAuth(db, req);
+    const q = cleanString(query.get("q"), 100).toLowerCase();
+    const instFilter = cleanString(query.get("instrument"), 50).toLowerCase();
+    const genreFilter = cleanString(query.get("genre"), 50).toLowerCase();
+
+    const meSongGenres = getUserSongGenres(db, user.id);
+    const followerCounts = new Map(
+      db.prepare("SELECT following_id, COUNT(*) AS c FROM follows WHERE status = 'accepted' GROUP BY following_id").all().map((r) => [r.following_id, r.c])
+    );
+    const followingCounts = new Map(
+      db.prepare("SELECT follower_id, COUNT(*) AS c FROM follows WHERE status = 'accepted' GROUP BY follower_id").all().map((r) => [r.follower_id, r.c])
+    );
+
+    const rows = db
+      .prepare("SELECT * FROM users WHERE id != ? AND is_discoverable = 1 ORDER BY display_name ASC")
+      .all(user.id);
+
+    let musicians = rows.map((row) => {
+      const m = serializePublicMusician(row);
+      const { score, reasons } = computeMatchScore(user, meSongGenres, row);
+      const connectionState = getConnectionState(db, user.id, row.id);
+      return {
+        ...m,
+        followerCount: followerCounts.get(row.id) || 0,
+        followingCount: followingCounts.get(row.id) || 0,
+        connectionState,
+        isFollowing: connectionState === "connected",
+        matchScore: score,
+        matchReasons: reasons,
+      };
+    });
+
+    if (q) {
+      musicians = musicians.filter(
+        (m) =>
+          m.displayName.toLowerCase().includes(q) ||
+          m.bio.toLowerCase().includes(q) ||
+          m.location.toLowerCase().includes(q) ||
+          m.instruments.some((i) => i.toLowerCase().includes(q)) ||
+          m.genres.some((g) => g.toLowerCase().includes(q))
+      );
+    }
+    if (instFilter) {
+      musicians = musicians.filter((m) =>
+        m.instruments.some((i) => i.toLowerCase() === instFilter)
+      );
+    }
+    if (genreFilter) {
+      musicians = musicians.filter((m) =>
+        m.genres.some((g) => g.toLowerCase() === genreFilter)
+      );
+    }
+
+    musicians.sort((a, b) => b.matchScore - a.matchScore || a.displayName.localeCompare(b.displayName));
+
+    // Also return available instrument/genre filter options across discoverable users
+    const allInstruments = new Set();
+    const allGenres = new Set();
+    for (const r of rows) {
+      for (const i of safeJsonArray(r.instruments)) allInstruments.add(i);
+      for (const g of safeJsonArray(r.genres)) allGenres.add(g);
+    }
+
+    const myStats = {
+      followerCount: followerCounts.get(user.id) || 0,
+      followingCount: followingCounts.get(user.id) || 0,
+    };
+
+    return sendJson(res, 200, {
+      musicians,
+      myStats,
+      facets: {
+        instruments: [...allInstruments].sort(),
+        genres: [...allGenres].sort(),
+      },
+    });
+  }
+
+  if ((params = matchRoute("/api/musicians/:userId", pathname)) && method === "GET") {
+    const { user } = requireAuth(db, req);
+    const target = db.prepare("SELECT * FROM users WHERE id = ?").get(params.userId);
+    if (!target) throw new HttpError(404, "Musician profile not found.");
+
+    const isSelf = target.id === user.id;
+    const isBandmate = Boolean(
+      db
+        .prepare(
+          `
+          SELECT 1
+          FROM band_memberships a
+          JOIN band_memberships b ON a.band_id = b.band_id
+          WHERE a.user_id = ? AND b.user_id = ? AND a.status = 'active' AND b.status = 'active'
+          LIMIT 1
+        `
+        )
+        .get(user.id, target.id)
+    );
+    if (!isSelf && !isBandmate && !target.is_discoverable) {
+      throw new HttpError(403, "This musician profile is private.");
+    }
+
+    const followerCount = db.prepare("SELECT COUNT(*) AS c FROM follows WHERE following_id = ? AND status = 'accepted'").get(target.id).c;
+    const followingCount = db.prepare("SELECT COUNT(*) AS c FROM follows WHERE follower_id = ? AND status = 'accepted'").get(target.id).c;
+    const connectionState = isSelf ? "self" : getConnectionState(db, user.id, target.id);
+    const isFollowing = connectionState === "connected";
+    const meSongGenres = getUserSongGenres(db, user.id);
+    const { score, reasons } = isSelf
+      ? { score: 0, reasons: [] }
+      : computeMatchScore(user, meSongGenres, target);
+
+    return sendJson(res, 200, {
+      musician: {
+        ...serializePublicMusician(target),
+        followerCount,
+        followingCount,
+        connectionState,
+        isFollowing,
+        isSelf,
+        matchScore: score,
+        matchReasons: reasons,
+      },
+    });
+  }
+
+  // Send a follow request (or auto-accept if the other user already requested to follow me)
+  if ((params = matchRoute("/api/musicians/:userId/follow", pathname)) && method === "POST") {
+    const { user } = requireAuth(db, req);
+    const target = db.prepare("SELECT * FROM users WHERE id = ?").get(params.userId);
+    if (!target) throw new HttpError(404, "Musician not found.");
+    if (target.id === user.id) throw new HttpError(400, "You cannot follow yourself.");
+
+    const cur = getConnectionState(db, user.id, target.id);
+    const now = new Date().toISOString();
+    let nextState = cur;
+
+    if (cur === "none") {
+      db.prepare("INSERT INTO follows (follower_id, following_id, status, created_at) VALUES (?, ?, 'pending', ?)").run(
+        user.id,
+        target.id,
+        now
+      );
+      nextState = "requested";
+      const inst = safeJsonArray(user.instruments);
+      const gen = safeJsonArray(user.genres);
+      const detail = [inst.length ? `Plays ${inst.slice(0, 3).join(", ")}` : "", gen.length ? gen.slice(0, 3).join(", ") : ""]
+        .filter(Boolean)
+        .join(" · ");
+      notifyUser(
+        db,
+        target.id,
+        user.id,
+        null,
+        "follow_request",
+        `${user.display_name} requested to follow you`,
+        detail || "Accept to connect and message about gigs & practice.",
+        "/messages?tab=requests"
+      );
+    } else if (cur === "incoming") {
+      // Mutual intent: accept their incoming request immediately!
+      db.prepare(
+        "UPDATE follows SET status = 'accepted' WHERE follower_id = ? AND following_id = ?"
+      ).run(target.id, user.id);
+      nextState = "connected";
+      notifyUser(
+        db,
+        target.id,
+        user.id,
+        null,
+        "follow_accepted",
+        `${user.display_name} accepted your follow request`,
+        "You're connected! Message each other about gigs, performances, and practice.",
+        `/messages?user=${user.id}`
+      );
+    }
+
+    const followerCount = db.prepare("SELECT COUNT(*) AS c FROM follows WHERE following_id = ? AND status = 'accepted'").get(target.id).c;
+    return sendJson(res, 200, {
+      ok: true,
+      connectionState: nextState,
+      isFollowing: nextState === "connected",
+      followerCount,
+    });
+  }
+
+  // Cancel outgoing follow request OR disconnect/unfollow
+  if ((params = matchRoute("/api/musicians/:userId/follow", pathname)) && method === "DELETE") {
+    const { user } = requireAuth(db, req);
+    db.prepare(
+      "DELETE FROM follows WHERE (follower_id = ? AND following_id = ?) OR (follower_id = ? AND following_id = ? AND status = 'accepted')"
+    ).run(user.id, params.userId, params.userId, user.id);
+    const followerCount = db
+      .prepare("SELECT COUNT(*) AS c FROM follows WHERE following_id = ? AND status = 'accepted'")
+      .get(params.userId).c;
+    const connectionState = getConnectionState(db, user.id, params.userId);
+    return sendJson(res, 200, {
+      ok: true,
+      connectionState,
+      isFollowing: connectionState === "connected",
+      followerCount,
+    });
+  }
+
+  // --- FOLLOW REQUESTS ---
+  if (method === "GET" && pathname === "/api/follow-requests") {
+    const { user } = requireAuth(db, req);
+    const incoming = db
+      .prepare(
+        `
+        SELECT u.*, f.created_at AS requested_at
+        FROM follows f
+        JOIN users u ON u.id = f.follower_id
+        WHERE f.following_id = ? AND f.status = 'pending'
+        ORDER BY f.created_at DESC
+      `
+      )
+      .all(user.id)
+      .map((r) => ({ ...serializePublicMusician(r), requestedAt: r.requested_at }));
+
+    const outgoing = db
+      .prepare(
+        `
+        SELECT u.*, f.created_at AS requested_at
+        FROM follows f
+        JOIN users u ON u.id = f.following_id
+        WHERE f.follower_id = ? AND f.status = 'pending'
+        ORDER BY f.created_at DESC
+      `
+      )
+      .all(user.id)
+      .map((r) => ({ ...serializePublicMusician(r), requestedAt: r.requested_at }));
+
+    return sendJson(res, 200, { incoming, outgoing });
+  }
+
+  if ((params = matchRoute("/api/follow-requests/:followerId/accept", pathname)) && method === "POST") {
+    const { user } = requireAuth(db, req);
+    const followerId = params.followerId;
+    const reqRow = db
+      .prepare("SELECT * FROM follows WHERE follower_id = ? AND following_id = ? AND status = 'pending'")
+      .get(followerId, user.id);
+    if (!reqRow) throw new HttpError(404, "Pending follow request not found.");
+
+    db.prepare("UPDATE follows SET status = 'accepted' WHERE follower_id = ? AND following_id = ?").run(
+      followerId,
+      user.id
+    );
+    // Mark matching follow_request notification read
+    db.prepare(
+      "UPDATE notifications SET read_at = ? WHERE user_id = ? AND actor_id = ? AND kind = 'follow_request' AND read_at IS NULL"
+    ).run(new Date().toISOString(), user.id, followerId);
+
+    notifyUser(
+      db,
+      followerId,
+      user.id,
+      null,
+      "follow_accepted",
+      `${user.display_name} accepted your follow request`,
+      "You're connected! Message each other about gigs, performances, and practice.",
+      `/messages?user=${user.id}`
+    );
+
+    const peer = db.prepare("SELECT * FROM users WHERE id = ?").get(followerId);
+    return sendJson(res, 200, {
+      ok: true,
+      connectionState: "connected",
+      peer: serializePublicMusician(peer),
+    });
+  }
+
+  if ((params = matchRoute("/api/follow-requests/:followerId/decline", pathname)) && method === "POST") {
+    const { user } = requireAuth(db, req);
+    const followerId = params.followerId;
+    db.prepare("DELETE FROM follows WHERE follower_id = ? AND following_id = ? AND status = 'pending'").run(
+      followerId,
+      user.id
+    );
+    db.prepare(
+      "UPDATE notifications SET read_at = ? WHERE user_id = ? AND actor_id = ? AND kind = 'follow_request' AND read_at IS NULL"
+    ).run(new Date().toISOString(), user.id, followerId);
+    return sendJson(res, 200, { ok: true });
+  }
+
+  // --- DIRECT MESSAGES (Connected musicians only) ---
+  if (method === "GET" && pathname === "/api/messages/conversations") {
+    const { user } = requireAuth(db, req);
+    const peerRows = db
+      .prepare(
+        `
+        SELECT DISTINCT u.*
+        FROM follows f
+        JOIN users u ON u.id = CASE WHEN f.follower_id = ? THEN f.following_id ELSE f.follower_id END
+        WHERE f.status = 'accepted' AND (f.follower_id = ? OR f.following_id = ?)
+        ORDER BY u.display_name ASC
+      `
+      )
+      .all(user.id, user.id, user.id);
+
+    const conversations = peerRows
+      .map((peer) => {
+        const last = db
+          .prepare(
+            `
+            SELECT * FROM direct_messages
+            WHERE (sender_id = ? AND recipient_id = ?) OR (sender_id = ? AND recipient_id = ?)
+            ORDER BY created_at DESC
+            LIMIT 1
+          `
+          )
+          .get(user.id, peer.id, peer.id, user.id);
+        const unreadCount = db
+          .prepare(
+            "SELECT COUNT(*) AS c FROM direct_messages WHERE sender_id = ? AND recipient_id = ? AND read_at IS NULL"
+          )
+          .get(peer.id, user.id).c;
+        return {
+          peer: serializePublicMusician(peer),
+          lastMessage: last ? serializeDirectMessage(last) : null,
+          unreadCount,
+        };
+      })
+      .sort((a, b) => {
+        const ta = a.lastMessage ? new Date(a.lastMessage.createdAt).getTime() : 0;
+        const tb = b.lastMessage ? new Date(b.lastMessage.createdAt).getTime() : 0;
+        return tb - ta || a.peer.displayName.localeCompare(b.peer.displayName);
+      });
+
+    const { dmUnread, pendingRequests } = getDmSummaryCounts(db, user.id);
+    return sendJson(res, 200, { conversations, dmUnread, pendingRequests });
+  }
+
+  if ((params = matchRoute("/api/direct-messages/:userId", pathname)) && method === "GET") {
+    const { user } = requireAuth(db, req);
+    const peerId = params.userId;
+    const peer = db.prepare("SELECT * FROM users WHERE id = ?").get(peerId);
+    if (!peer) throw new HttpError(404, "Musician not found.");
+    if (!areConnected(db, user.id, peerId)) {
+      throw new HttpError(403, "You can only message musicians you are connected with.");
+    }
+
+    if (query.get("markRead") === "1") {
+      const now = new Date().toISOString();
+      db.prepare(
+        "UPDATE direct_messages SET read_at = ? WHERE sender_id = ? AND recipient_id = ? AND read_at IS NULL"
+      ).run(now, peerId, user.id);
+      db.prepare(
+        "UPDATE notifications SET read_at = ? WHERE user_id = ? AND actor_id = ? AND kind IN ('direct_message', 'follow_accepted') AND read_at IS NULL"
+      ).run(now, user.id, peerId);
+    }
+
+    const rows = db
+      .prepare(
+        `
+        SELECT * FROM direct_messages
+        WHERE (sender_id = ? AND recipient_id = ?) OR (sender_id = ? AND recipient_id = ?)
+        ORDER BY created_at ASC
+        LIMIT 200
+      `
+      )
+      .all(user.id, peerId, peerId, user.id);
+
+    return sendJson(res, 200, {
+      peer: serializePublicMusician(peer),
+      messages: rows.map(serializeDirectMessage),
+    });
+  }
+
+  if ((params = matchRoute("/api/direct-messages/:userId", pathname)) && method === "POST") {
+    const { user } = requireAuth(db, req);
+    const peerId = params.userId;
+    const peer = db.prepare("SELECT * FROM users WHERE id = ?").get(peerId);
+    if (!peer) throw new HttpError(404, "Musician not found.");
+    if (!areConnected(db, user.id, peerId)) {
+      throw new HttpError(403, "Connect with this musician before sending a direct message.");
+    }
+
+    const body = await readJsonBody(req);
+    const text = cleanString(body.body, 2000);
+    if (!text) {
+      throw new HttpError(400, "Message cannot be empty.", { body: "Write a message first." });
+    }
+    const rawTopic = cleanString(body.topic, 20).toLowerCase();
+    const topic = ["general", "gig", "practice"].includes(rawTopic) ? rawTopic : "general";
+
+    const id = generateId();
+    const now = new Date().toISOString();
+    db.prepare(
+      `
+      INSERT INTO direct_messages (id, sender_id, recipient_id, topic, body, read_at, created_at)
+      VALUES (?, ?, ?, ?, ?, NULL, ?)
+    `
+    ).run(id, user.id, peerId, topic, text, now);
+
+    const tLabel = topicDisplayLabel(topic);
+    const preview = text.length > 110 ? `${text.slice(0, 107)}...` : text;
+    notifyUser(
+      db,
+      peerId,
+      user.id,
+      null,
+      "direct_message",
+      `New message from ${user.display_name}${tLabel ? ` (${tLabel})` : ""}`,
+      preview,
+      `/messages?user=${user.id}`
+    );
+
+    const row = db.prepare("SELECT * FROM direct_messages WHERE id = ?").get(id);
+    return sendJson(res, 201, { message: serializeDirectMessage(row) });
+  }
+
+  // --- NOTIFICATIONS ---
+  if (method === "GET" && pathname === "/api/notifications") {
+    const { user } = requireAuth(db, req);
+    const items = db
+      .prepare(
+        `
+        SELECT n.*, u.display_name AS actor_name, b.name AS band_name
+        FROM notifications n
+        LEFT JOIN users u ON u.id = n.actor_id
+        LEFT JOIN bands b ON b.id = n.band_id
+        WHERE n.user_id = ?
+        ORDER BY n.created_at DESC
+        LIMIT 40
+      `
+      )
+      .all(user.id)
+      .map((n) => ({
+        id: n.id,
+        kind: n.kind,
+        bandId: n.band_id,
+        bandName: n.band_name || null,
+        actorId: n.actor_id,
+        actorName: n.actor_name || null,
+        title: n.title,
+        body: n.body,
+        link: n.link,
+        readAt: n.read_at,
+        createdAt: n.created_at,
+      }));
+    const unreadCount = db
+      .prepare("SELECT COUNT(*) AS c FROM notifications WHERE user_id = ? AND read_at IS NULL")
+      .get(user.id).c;
+    const bandUnread = getBandUnreadChatMap(db, user.id);
+    const { dmUnread, pendingRequests } = getDmSummaryCounts(db, user.id);
+    return sendJson(res, 200, {
+      notifications: items,
+      unreadCount,
+      bandUnread,
+      dmUnread,
+      pendingRequests,
+    });
+  }
+
+  if (method === "POST" && pathname === "/api/notifications/read-all") {
+    const { user } = requireAuth(db, req);
+    db.prepare("UPDATE notifications SET read_at = ? WHERE user_id = ? AND read_at IS NULL").run(
+      new Date().toISOString(),
+      user.id
+    );
+    return sendJson(res, 200, { ok: true });
+  }
+
+  if ((params = matchRoute("/api/notifications/:notifId/read", pathname)) && method === "POST") {
+    const { user } = requireAuth(db, req);
+    db.prepare("UPDATE notifications SET read_at = ? WHERE id = ? AND user_id = ?").run(
+      new Date().toISOString(),
+      params.notifId,
+      user.id
+    );
+    return sendJson(res, 200, { ok: true });
+  }
+
+  // --- DASHBOARD ---
+  if (method === "GET" && pathname === "/api/dashboard") {
+    const { user } = requireAuth(db, req);
+    const unreadMap = getBandUnreadChatMap(db, user.id);
+    const bands = db
+      .prepare(
+        `
+        SELECT b.*, bm.role,
+               (SELECT COUNT(*) FROM band_memberships m WHERE m.band_id = b.id AND m.status = 'active') AS member_count,
+               (SELECT COUNT(*) FROM songs s WHERE s.band_id = b.id) AS song_count
+        FROM band_memberships bm
+        JOIN bands b ON b.id = bm.band_id
+        WHERE bm.user_id = ? AND bm.status = 'active'
+        ORDER BY b.updated_at DESC
+      `
+      )
+      .all(user.id)
+      .map((r) => ({ ...serializeBand(r), songCount: r.song_count, unreadCount: unreadMap[r.id] || 0 }));
+
+    const unreadNotifications = db
+      .prepare("SELECT COUNT(*) AS c FROM notifications WHERE user_id = ? AND read_at IS NULL")
+      .get(user.id).c;
+
+    const nowIso = new Date().toISOString();
+    const upcomingRows = db
+      .prepare(
+        `
+        SELECT r.*, b.name AS band_name,
+               COALESCE(a.response, 'pending') AS my_response
+        FROM rehearsals r
+        JOIN band_memberships bm ON bm.band_id = r.band_id AND bm.user_id = ? AND bm.status = 'active'
+        JOIN bands b ON b.id = r.band_id
+        LEFT JOIN attendance a ON a.rehearsal_id = r.id AND a.user_id = ?
+        WHERE r.status = 'scheduled' AND r.starts_at >= ?
+        ORDER BY r.starts_at ASC
+        LIMIT 8
+      `
+      )
+      .all(user.id, user.id, nowIso);
+
+    const upcomingRehearsals = upcomingRows.map((r) => ({
+      id: r.id,
+      bandId: r.band_id,
+      bandName: r.band_name,
+      title: r.title,
+      startsAt: r.starts_at,
+      endsAt: r.ends_at,
+      location: r.location,
+      myResponse: r.my_response,
+    }));
+
+    return sendJson(res, 200, {
+      user: serializeUser(user),
+      bands,
+      upcomingRehearsals,
+      unreadNotifications,
+    });
+  }
+
+  // --- BANDS ---
+  if (method === "GET" && pathname === "/api/bands") {
+    const { user } = requireAuth(db, req);
+    const unreadMap = getBandUnreadChatMap(db, user.id);
+    const bands = db
+      .prepare(
+        `
+        SELECT b.*, bm.role,
+               (SELECT COUNT(*) FROM band_memberships m WHERE m.band_id = b.id AND m.status = 'active') AS member_count,
+               (SELECT COUNT(*) FROM songs s WHERE s.band_id = b.id) AS song_count
+        FROM band_memberships bm
+        JOIN bands b ON b.id = bm.band_id
+        WHERE bm.user_id = ? AND bm.status = 'active'
+        ORDER BY b.updated_at DESC
+      `
+      )
+      .all(user.id)
+      .map((r) => ({ ...serializeBand(r), songCount: r.song_count, unreadCount: unreadMap[r.id] || 0 }));
+
+    const unreadNotifications = db
+      .prepare("SELECT COUNT(*) AS c FROM notifications WHERE user_id = ? AND read_at IS NULL")
+      .get(user.id).c;
+    return sendJson(res, 200, { bands });
+  }
+
+  if (method === "POST" && pathname === "/api/bands") {
+    const { user } = requireAuth(db, req);
+    const body = await readJsonBody(req);
+    const name = cleanString(body.name, 80);
+    if (!name || name.length < 2) {
+      throw new HttpError(400, "Band name must be at least 2 characters.", {
+        name: "Enter a band name (at least 2 characters).",
+      });
+    }
+    const description = cleanString(body.description, 600);
+    const genres = cleanStringList(body.genres, 10, 40);
+    const bandId = generateId();
+    const slug = uniqueBandSlug(db, name);
+    const now = new Date().toISOString();
+
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      db.prepare(
+        `
+        INSERT INTO bands (id, slug, name, description, genres, created_by, status, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)
+      `
+      ).run(bandId, slug, name, description, JSON.stringify(genres), user.id, now, now);
+
+      db.prepare(
+        `
+        INSERT INTO band_memberships (id, band_id, user_id, role, status, joined_at)
+        VALUES (?, ?, ?, 'owner', 'active', ?)
+      `
+      ).run(generateId(), bandId, user.id, now);
+      db.exec("COMMIT");
+    } catch (e) {
+      db.exec("ROLLBACK");
+      throw e;
+    }
+
+    const row = db.prepare("SELECT * FROM bands WHERE id = ?").get(bandId);
+    return sendJson(res, 201, { band: serializeBand(row, "owner", 1) });
+  }
+
+  // GET /api/bands/:bandId
+  if ((params = matchRoute("/api/bands/:bandId", pathname)) && method === "GET") {
+    const { user } = requireAuth(db, req);
+    const { band, membership } = requireBandMember(db, user.id, params.bandId);
+
+    const members = db
+      .prepare(
+        `
+        SELECT u.id, u.display_name, u.bio, u.instruments, u.genres, u.experience_level, u.location,
+               bm.role, bm.joined_at
+        FROM band_memberships bm
+        JOIN users u ON u.id = bm.user_id
+        WHERE bm.band_id = ? AND bm.status = 'active'
+        ORDER BY
+          CASE bm.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END,
+          u.display_name ASC
+      `
+      )
+      .all(band.id)
+      .map((m) => ({
+        userId: m.id,
+        displayName: m.display_name,
+        bio: m.bio,
+        instruments: JSON.parse(m.instruments || "[]"),
+        genres: JSON.parse(m.genres || "[]"),
+        experienceLevel: m.experience_level,
+        location: m.location,
+        role: m.role,
+        joinedAt: m.joined_at,
+      }));
+
+    const songs = db
+      .prepare("SELECT * FROM songs WHERE band_id = ? ORDER BY updated_at DESC, title ASC")
+      .all(band.id)
+      .map(serializeSong);
+
+    const rehearsals = db
+      .prepare("SELECT * FROM rehearsals WHERE band_id = ? ORDER BY starts_at ASC")
+      .all(band.id)
+      .map((r) => buildRehearsalPayload(db, r, user.id));
+
+    let invitations = [];
+    if (isAdminRole(membership.role)) {
+      invitations = db
+        .prepare("SELECT * FROM invitations WHERE band_id = ? ORDER BY created_at DESC LIMIT 20")
+        .all(band.id)
+        .map((inv) => {
+          const st = getInvitationState(inv);
+          return {
+            id: inv.id,
+            code: inv.code,
+            expiresAt: inv.expires_at,
+            revokedAt: inv.revoked_at,
+            usedCount: inv.used_count,
+            maxUses: inv.max_uses,
+            createdAt: inv.created_at,
+            valid: st.valid,
+          };
+        });
+    }
+
+    const unreadChatCount = db
+      .prepare(
+        "SELECT COUNT(*) AS c FROM notifications WHERE user_id = ? AND band_id = ? AND read_at IS NULL AND kind IN ('message', 'band_update')"
+      )
+      .get(user.id, band.id).c;
+
+    return sendJson(res, 200, {
+      band: serializeBand(band, membership.role, members.length),
+      members,
+      songs,
+      rehearsals,
+      invitations,
+      unreadChatCount,
+    });
+  }
+
+  // PUT /api/bands/:bandId
+  if ((params = matchRoute("/api/bands/:bandId", pathname)) && method === "PUT") {
+    const { user } = requireAuth(db, req);
+    const { band, membership } = requireBandAdmin(db, user.id, params.bandId);
+    const body = await readJsonBody(req);
+    const name = cleanString(body.name, 80);
+    if (!name || name.length < 2) {
+      throw new HttpError(400, "Band name must be at least 2 characters.", {
+        name: "Enter a band name (at least 2 characters).",
+      });
+    }
+    const description = cleanString(body.description, 600);
+    const genres = cleanStringList(body.genres, 10, 40);
+    const now = new Date().toISOString();
+
+    db.prepare("UPDATE bands SET name = ?, description = ?, genres = ?, updated_at = ? WHERE id = ?").run(
+      name,
+      description,
+      JSON.stringify(genres),
+      now,
+      band.id
+    );
+    const updated = db.prepare("SELECT * FROM bands WHERE id = ?").get(band.id);
+    const count = db
+      .prepare("SELECT COUNT(*) AS c FROM band_memberships WHERE band_id = ? AND status = 'active'")
+      .get(band.id).c;
+    return sendJson(res, 200, { band: serializeBand(updated, membership.role, count) });
+  }
+
+  // --- INVITATIONS ---
+  if ((params = matchRoute("/api/bands/:bandId/invitations", pathname)) && method === "POST") {
+    const { user } = requireAuth(db, req);
+    const { band } = requireBandAdmin(db, user.id, params.bandId);
+    const body = await readJsonBody(req);
+
+    const daysRaw = Number(body.expiresInDays);
+    const days = Number.isFinite(daysRaw) ? Math.min(Math.max(Math.round(daysRaw), 1), 90) : 7;
+    const maxUsesRaw = body.maxUses === "" || body.maxUses === null || body.maxUses === undefined ? null : Number(body.maxUses);
+    const maxUses = maxUsesRaw !== null && Number.isFinite(maxUsesRaw) && maxUsesRaw >= 1 ? Math.round(maxUsesRaw) : null;
+
+    const now = new Date();
+    const expiresAt = new Date(now.getTime() + days * 24 * 3600 * 1000).toISOString();
+    const id = generateId();
+    const code = generateInviteCode();
+
+    db.prepare(
+      `
+      INSERT INTO invitations (id, band_id, code, created_by, expires_at, revoked_at, max_uses, used_count, created_at)
+      VALUES (?, ?, ?, ?, ?, NULL, ?, 0, ?)
+    `
+    ).run(id, band.id, code, user.id, expiresAt, maxUses, now.toISOString());
+
+    return sendJson(res, 201, {
+      invitation: {
+        id,
+        code,
+        expiresAt,
+        revokedAt: null,
+        maxUses,
+        usedCount: 0,
+        createdAt: now.toISOString(),
+        valid: true,
+      },
+    });
+  }
+
+  if (
+    (params = matchRoute("/api/bands/:bandId/invitations/:inviteId/revoke", pathname)) &&
+    method === "POST"
+  ) {
+    const { user } = requireAuth(db, req);
+    const { band } = requireBandAdmin(db, user.id, params.bandId);
+    const inv = db
+      .prepare("SELECT * FROM invitations WHERE id = ? AND band_id = ?")
+      .get(params.inviteId, band.id);
+    if (!inv) throw new HttpError(404, "Invitation not found.");
+    const now = new Date().toISOString();
+    db.prepare("UPDATE invitations SET revoked_at = ? WHERE id = ?").run(now, inv.id);
+    return sendJson(res, 200, { ok: true, revokedAt: now });
+  }
+
+  // Public preview of invite code (returns band name + validity only — no private data)
+  if ((params = matchRoute("/api/invitations/:code", pathname)) && method === "GET") {
+    const code = cleanString(params.code, 100);
+    const inv = db
+      .prepare(
+        `
+        SELECT i.*, b.name AS band_name, b.description AS band_description
+        FROM invitations i
+        JOIN bands b ON b.id = i.band_id
+        WHERE i.code = ?
+      `
+      )
+      .get(code);
+    const st = getInvitationState(inv);
+    if (!st.valid) {
+      return sendJson(res, 200, { valid: false, reason: st.reason });
+    }
+    return sendJson(res, 200, {
+      valid: true,
+      code: inv.code,
+      bandName: inv.band_name,
+      bandDescription: inv.band_description,
+      expiresAt: inv.expires_at,
+    });
+  }
+
+  // Join a band using invite code
+  if ((params = matchRoute("/api/invitations/:code/accept", pathname)) && method === "POST") {
+    const { user } = requireAuth(db, req);
+    const code = cleanString(params.code, 100);
+
+    db.exec("BEGIN IMMEDIATE");
+    let targetBandId;
+    let alreadyMember = false;
+    try {
+      const inv = db.prepare("SELECT * FROM invitations WHERE code = ?").get(code);
+      const st = getInvitationState(inv);
+      if (!st.valid) {
+        db.exec("ROLLBACK");
+        throw new HttpError(400, st.reason);
+      }
+      targetBandId = inv.band_id;
+      const existing = db
+        .prepare("SELECT * FROM band_memberships WHERE band_id = ? AND user_id = ?")
+        .get(targetBandId, user.id);
+
+      const now = new Date().toISOString();
+      if (existing && existing.status === "active") {
+        alreadyMember = true;
+      } else if (existing) {
+        db.prepare(
+          "UPDATE band_memberships SET status = 'active', role = 'member', joined_at = ? WHERE id = ?"
+        ).run(now, existing.id);
+        db.prepare("UPDATE invitations SET used_count = used_count + 1 WHERE id = ?").run(inv.id);
+      } else {
+        db.prepare(
+          `
+          INSERT INTO band_memberships (id, band_id, user_id, role, status, joined_at)
+          VALUES (?, ?, ?, 'member', 'active', ?)
+        `
+        ).run(generateId(), targetBandId, user.id, now);
+        db.prepare("UPDATE invitations SET used_count = used_count + 1 WHERE id = ?").run(inv.id);
+      }
+      db.exec("COMMIT");
+    } catch (e) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {}
+      throw e;
+    }
+
+    const band = db.prepare("SELECT * FROM bands WHERE id = ?").get(targetBandId);
+    if (!alreadyMember && band) {
+      postSystemMessage(
+        db,
+        band.id,
+        user.id,
+        `${user.display_name} joined ${band.name}.`,
+        `New member in ${band.name}`,
+        `/bands/${band.id}?tab=members`
+      );
+    }
+    return sendJson(res, 200, {
+      band: serializeBand(band),
+      alreadyMember,
+    });
+  }
+
+  // --- MEMBERS ---
+  if (
+    (params = matchRoute("/api/bands/:bandId/members/:userId", pathname)) &&
+    method === "DELETE"
+  ) {
+    const { user } = requireAuth(db, req);
+    const { band, membership } = requireBandMember(db, user.id, params.bandId);
+    const targetUserId = params.userId;
+
+    const target = db
+      .prepare(
+        "SELECT * FROM band_memberships WHERE band_id = ? AND user_id = ? AND status = 'active'"
+      )
+      .get(band.id, targetUserId);
+    if (!target) throw new HttpError(404, "Member not found in this band.");
+
+    const isSelf = targetUserId === user.id;
+    if (!isSelf && !isAdminRole(membership.role)) {
+      throw new HttpError(403, "Only band administrators can remove other members.");
+    }
+    if (target.role === "owner") {
+      throw new HttpError(
+        400,
+        "The band owner must transfer ownership before leaving or being removed."
+      );
+    }
+
+    db.prepare("UPDATE band_memberships SET status = 'removed' WHERE id = ?").run(target.id);
+    return sendJson(res, 200, { ok: true });
+  }
+
+  // Transfer ownership (OD-05)
+  if (
+    (params = matchRoute("/api/bands/:bandId/transfer-ownership", pathname)) &&
+    method === "POST"
+  ) {
+    const { user } = requireAuth(db, req);
+    const { band, membership } = requireBandMember(db, user.id, params.bandId);
+    if (membership.role !== "owner") {
+      throw new HttpError(403, "Only the current band owner can transfer ownership.");
+    }
+    const body = await readJsonBody(req);
+    const newOwnerId = cleanString(body.newOwnerId, 80);
+    if (newOwnerId === user.id) {
+      throw new HttpError(400, "You already own this band.");
+    }
+    const target = db
+      .prepare(
+        "SELECT * FROM band_memberships WHERE band_id = ? AND user_id = ? AND status = 'active'"
+      )
+      .get(band.id, newOwnerId);
+    if (!target) {
+      throw new HttpError(404, "Target member not found in this band.");
+    }
+
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      db.prepare("UPDATE band_memberships SET role = 'member' WHERE id = ?").run(membership.id);
+      db.prepare("UPDATE band_memberships SET role = 'owner' WHERE id = ?").run(target.id);
+      db.exec("COMMIT");
+    } catch (e) {
+      db.exec("ROLLBACK");
+      throw e;
+    }
+    return sendJson(res, 200, { ok: true });
+  }
+
+  // --- SONGS ---
+  if ((params = matchRoute("/api/bands/:bandId/songs", pathname)) && method === "GET") {
+    const { user } = requireAuth(db, req);
+    const { band } = requireBandMember(db, user.id, params.bandId);
+    const q = cleanString(query.get("q"), 100).toLowerCase();
+    const genre = cleanString(query.get("genre"), 40).toLowerCase();
+
+    let rows = db
+      .prepare("SELECT * FROM songs WHERE band_id = ? ORDER BY updated_at DESC, title ASC")
+      .all(band.id);
+
+    if (q) {
+      rows = rows.filter(
+        (s) =>
+          s.title.toLowerCase().includes(q) ||
+          s.artist.toLowerCase().includes(q) ||
+          s.genre.toLowerCase().includes(q)
+      );
+    }
+    if (genre) {
+      rows = rows.filter((s) => s.genre.toLowerCase() === genre);
+    }
+    return sendJson(res, 200, { songs: rows.map(serializeSong) });
+  }
+
+  if ((params = matchRoute("/api/bands/:bandId/songs", pathname)) && method === "POST") {
+    const { user } = requireAuth(db, req);
+    const { band } = requireBandMember(db, user.id, params.bandId);
+    const body = await readJsonBody(req);
+    const parsed = parseSongInput(body);
+    const row = insertSongRecord(db, band.id, user.id, parsed);
+    postSystemMessage(
+      db,
+      band.id,
+      user.id,
+      `${user.display_name} added "${parsed.title}"${parsed.artist ? ` by ${parsed.artist}` : ""} to the song library.`,
+      `New song in ${band.name}`,
+      `/bands/${band.id}?tab=songs`
+    );
+    return sendJson(res, 201, { song: serializeSong(row) });
+  }
+
+  if ((params = matchRoute("/api/bands/:bandId/songs/:songId", pathname)) && method === "PUT") {
+    const { user } = requireAuth(db, req);
+    const { band } = requireBandMember(db, user.id, params.bandId);
+    const existing = db
+      .prepare("SELECT * FROM songs WHERE id = ? AND band_id = ?")
+      .get(params.songId, band.id);
+    if (!existing) throw new HttpError(404, "Song not found.");
+
+    const body = await readJsonBody(req);
+    const s = parseSongInput(body);
+    const now = new Date().toISOString();
+
+    db.prepare(
+      `
+      UPDATE songs
+      SET title = ?, artist = ?, album = ?, song_key = ?, bpm = ?, genre = ?, difficulty = ?, notes = ?,
+          reference_url = ?, apple_music_url = ?, spotify_url = ?, youtube_music_url = ?, artwork_url = ?, preview_url = ?, lyrics = ?, lyrics_offset = ?,
+          updated_at = ?
+      WHERE id = ? AND band_id = ?
+    `
+    ).run(
+      s.title,
+      s.artist,
+      s.album,
+      s.songKey,
+      s.bpm,
+      s.genre,
+      s.difficulty,
+      s.notes,
+      s.referenceUrl,
+      s.appleMusicUrl,
+      s.spotifyUrl,
+      s.youtubeMusicUrl,
+      s.artworkUrl,
+      s.previewUrl,
+      s.lyrics,
+      s.lyricsOffset !== null ? s.lyricsOffset : existing.lyrics_offset,
+      now,
+      existing.id,
+      band.id
+    );
+
+    const row = db.prepare("SELECT * FROM songs WHERE id = ?").get(existing.id);
+    return sendJson(res, 200, { song: serializeSong(row) });
+  }
+
+  // Save/reset persistent lyrics sync offset for a band song
+  if (
+    (params = matchRoute("/api/bands/:bandId/songs/:songId/lyrics-sync", pathname)) &&
+    method === "PATCH"
+  ) {
+    const { user } = requireAuth(db, req);
+    const { band } = requireBandMember(db, user.id, params.bandId);
+    const existing = db
+      .prepare("SELECT id FROM songs WHERE id = ? AND band_id = ?")
+      .get(params.songId, band.id);
+    if (!existing) throw new HttpError(404, "Song not found.");
+
+    const body = await readJsonBody(req);
+    let lyricsOffset = null;
+    if (body.lyricsOffset !== null && body.lyricsOffset !== undefined && body.lyricsOffset !== "") {
+      const off = Number(body.lyricsOffset);
+      if (!Number.isFinite(off)) {
+        throw new HttpError(400, "Invalid sync offset.");
+      }
+      lyricsOffset = Math.max(-600, Math.min(1800, Math.round(off * 100) / 100));
+    }
+    const now = new Date().toISOString();
+    db.prepare("UPDATE songs SET lyrics_offset = ?, updated_at = ? WHERE id = ? AND band_id = ?").run(
+      lyricsOffset,
+      now,
+      existing.id,
+      band.id
+    );
+    const updated = db.prepare("SELECT * FROM songs WHERE id = ?").get(existing.id);
+    return sendJson(res, 200, { song: serializeSong(updated) });
+  }
+
+  if ((params = matchRoute("/api/bands/:bandId/songs/:songId", pathname)) && method === "DELETE") {
+    const { user } = requireAuth(db, req);
+    // OD-01: Reserve song deletion for administrators
+    const { band } = requireBandAdmin(db, user.id, params.bandId);
+    const existing = db
+      .prepare("SELECT id FROM songs WHERE id = ? AND band_id = ?")
+      .get(params.songId, band.id);
+    if (!existing) throw new HttpError(404, "Song not found.");
+    db.prepare("DELETE FROM songs WHERE id = ? AND band_id = ?").run(existing.id, band.id);
+    return sendJson(res, 200, { ok: true });
+  }
+
+  // --- REHEARSALS ---
+  if ((params = matchRoute("/api/bands/:bandId/rehearsals", pathname)) && method === "POST") {
+    const { user } = requireAuth(db, req);
+    const { band } = requireBandAdmin(db, user.id, params.bandId);
+    const body = await readJsonBody(req);
+
+    const title = cleanString(body.title, 120);
+    const startsAt = parseIsoDate(body.startsAt, "start time");
+    const endsAt = body.endsAt ? parseIsoDate(body.endsAt, "end time") : null;
+    const location = cleanString(body.location, 200);
+    const notes = cleanString(body.notes, 1000);
+
+    const fieldErrors = {};
+    if (!title) fieldErrors.title = "Enter a rehearsal title.";
+    if (!startsAt) fieldErrors.startsAt = "Choose a start date and time.";
+    if (!location) fieldErrors.location = "Enter a venue or online meeting link.";
+    if (startsAt && endsAt && new Date(endsAt).getTime() <= new Date(startsAt).getTime()) {
+      fieldErrors.endsAt = "End time must be after start time.";
+    }
+    if (Object.keys(fieldErrors).length > 0) {
+      throw new HttpError(400, "Please check the rehearsal details.", fieldErrors);
+    }
+
+    const id = generateId();
+    const now = new Date().toISOString();
+    const songIds = Array.isArray(body.songIds) ? body.songIds.slice(0, 50) : [];
+
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      db.prepare(
+        `
+        INSERT INTO rehearsals (id, band_id, title, starts_at, ends_at, location, notes, status, created_by, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'scheduled', ?, ?, ?)
+      `
+      ).run(id, band.id, title, startsAt, endsAt, location, notes, user.id, now, now);
+
+      const checkSong = db.prepare("SELECT id FROM songs WHERE id = ? AND band_id = ?");
+      const linkSong = db.prepare("INSERT OR IGNORE INTO rehearsal_songs (rehearsal_id, song_id) VALUES (?, ?)");
+      for (const sid of songIds) {
+        if (checkSong.get(String(sid), band.id)) {
+          linkSong.run(id, String(sid));
+        }
+      }
+      db.prepare("UPDATE bands SET updated_at = ? WHERE id = ?").run(now, band.id);
+      db.exec("COMMIT");
+    } catch (e) {
+      db.exec("ROLLBACK");
+      throw e;
+    }
+
+    const row = db.prepare("SELECT * FROM rehearsals WHERE id = ?").get(id);
+    postSystemMessage(
+      db,
+      band.id,
+      user.id,
+      `${user.display_name} scheduled rehearsal "${title}" at ${location}.`,
+      `New rehearsal in ${band.name}`,
+      `/bands/${band.id}?tab=rehearsals`
+    );
+    return sendJson(res, 201, { rehearsal: buildRehearsalPayload(db, row, user.id) });
+  }
+
+  if (
+    (params = matchRoute("/api/bands/:bandId/rehearsals/:rehearsalId", pathname)) &&
+    method === "PUT"
+  ) {
+    const { user } = requireAuth(db, req);
+    const { band } = requireBandAdmin(db, user.id, params.bandId);
+    const existing = db
+      .prepare("SELECT * FROM rehearsals WHERE id = ? AND band_id = ?")
+      .get(params.rehearsalId, band.id);
+    if (!existing) throw new HttpError(404, "Rehearsal not found.");
+
+    const body = await readJsonBody(req);
+    const title = cleanString(body.title, 120);
+    const startsAt = parseIsoDate(body.startsAt, "start time");
+    const endsAt = body.endsAt ? parseIsoDate(body.endsAt, "end time") : null;
+    const location = cleanString(body.location, 200);
+    const notes = cleanString(body.notes, 1000);
+
+    const fieldErrors = {};
+    if (!title) fieldErrors.title = "Enter a rehearsal title.";
+    if (!startsAt) fieldErrors.startsAt = "Choose a start date and time.";
+    if (!location) fieldErrors.location = "Enter a venue or online meeting link.";
+    if (startsAt && endsAt && new Date(endsAt).getTime() <= new Date(startsAt).getTime()) {
+      fieldErrors.endsAt = "End time must be after start time.";
+    }
+    if (Object.keys(fieldErrors).length > 0) {
+      throw new HttpError(400, "Please check the rehearsal details.", fieldErrors);
+    }
+
+    const now = new Date().toISOString();
+    const songIds = Array.isArray(body.songIds) ? body.songIds.slice(0, 50) : null;
+
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      db.prepare(
+        `
+        UPDATE rehearsals
+        SET title = ?, starts_at = ?, ends_at = ?, location = ?, notes = ?, updated_at = ?
+        WHERE id = ? AND band_id = ?
+      `
+      ).run(title, startsAt, endsAt, location, notes, now, existing.id, band.id);
+
+      if (songIds !== null) {
+        db.prepare("DELETE FROM rehearsal_songs WHERE rehearsal_id = ?").run(existing.id);
+        const checkSong = db.prepare("SELECT id FROM songs WHERE id = ? AND band_id = ?");
+        const linkSong = db.prepare("INSERT OR IGNORE INTO rehearsal_songs (rehearsal_id, song_id) VALUES (?, ?)");
+        for (const sid of songIds) {
+          if (checkSong.get(String(sid), band.id)) {
+            linkSong.run(existing.id, String(sid));
+          }
+        }
+      }
+      db.exec("COMMIT");
+    } catch (e) {
+      db.exec("ROLLBACK");
+      throw e;
+    }
+
+    const row = db.prepare("SELECT * FROM rehearsals WHERE id = ?").get(existing.id);
+    postSystemMessage(
+      db,
+      band.id,
+      user.id,
+      `${user.display_name} cancelled rehearsal "${existing.title}".`,
+      `Rehearsal cancelled in ${band.name}`,
+      `/bands/${band.id}?tab=rehearsals`
+    );
+    return sendJson(res, 200, { rehearsal: buildRehearsalPayload(db, row, user.id) });
+  }
+
+  if (
+    (params = matchRoute("/api/bands/:bandId/rehearsals/:rehearsalId/cancel", pathname)) &&
+    method === "POST"
+  ) {
+    const { user } = requireAuth(db, req);
+    const { band } = requireBandAdmin(db, user.id, params.bandId);
+    const existing = db
+      .prepare("SELECT * FROM rehearsals WHERE id = ? AND band_id = ?")
+      .get(params.rehearsalId, band.id);
+    if (!existing) throw new HttpError(404, "Rehearsal not found.");
+    const now = new Date().toISOString();
+    db.prepare("UPDATE rehearsals SET status = 'cancelled', updated_at = ? WHERE id = ?").run(
+      now,
+      existing.id
+    );
+    const row = db.prepare("SELECT * FROM rehearsals WHERE id = ?").get(existing.id);
+    postSystemMessage(
+      db,
+      band.id,
+      user.id,
+      `${user.display_name} cancelled rehearsal "${existing.title}".`,
+      `Rehearsal cancelled in ${band.name}`,
+      `/bands/${band.id}?tab=rehearsals`
+    );
+    return sendJson(res, 200, { rehearsal: buildRehearsalPayload(db, row, user.id) });
+  }
+
+  // Link an existing song OR create a new song (e.g. from online search) and link to a rehearsal
+  if (
+    (params = matchRoute("/api/bands/:bandId/rehearsals/:rehearsalId/songs", pathname)) &&
+    method === "POST"
+  ) {
+    const { user } = requireAuth(db, req);
+    const { band } = requireBandMember(db, user.id, params.bandId);
+    const rehearsal = db
+      .prepare("SELECT * FROM rehearsals WHERE id = ? AND band_id = ?")
+      .get(params.rehearsalId, band.id);
+    if (!rehearsal) throw new HttpError(404, "Rehearsal not found.");
+
+    const body = await readJsonBody(req);
+    let songRow = null;
+
+    if (body.songId) {
+      songRow = db
+        .prepare("SELECT * FROM songs WHERE id = ? AND band_id = ?")
+        .get(cleanString(body.songId, 80), band.id);
+      if (!songRow) throw new HttpError(404, "Song not found in this band library.");
+      db.prepare("INSERT OR IGNORE INTO rehearsal_songs (rehearsal_id, song_id) VALUES (?, ?)").run(
+        rehearsal.id,
+        songRow.id
+      );
+    } else if (body.song && typeof body.song === "object") {
+      const parsed = parseSongInput(body.song);
+      // Avoid duplicate library song if exact title + artist already exists in this band
+      songRow = db
+        .prepare(
+          "SELECT * FROM songs WHERE band_id = ? AND lower(title) = lower(?) AND lower(artist) = lower(?)"
+        )
+        .get(band.id, parsed.title, parsed.artist);
+      if (!songRow) {
+        songRow = insertSongRecord(db, band.id, user.id, parsed);
+      }
+      db.prepare("INSERT OR IGNORE INTO rehearsal_songs (rehearsal_id, song_id) VALUES (?, ?)").run(
+        rehearsal.id,
+        songRow.id
+      );
+    } else {
+      throw new HttpError(400, "Provide a songId or song object to add to this rehearsal.");
+    }
+
+    const updatedReh = db.prepare("SELECT * FROM rehearsals WHERE id = ?").get(rehearsal.id);
+    postSystemMessage(
+      db,
+      band.id,
+      user.id,
+      `${user.display_name} added "${songRow.title}" to rehearsal "${rehearsal.title}".`,
+      `Rehearsal updated in ${band.name}`,
+      `/bands/${band.id}?tab=rehearsals`
+    );
+    return sendJson(res, 201, {
+      song: serializeSong(songRow),
+      rehearsal: buildRehearsalPayload(db, updatedReh, user.id),
+    });
+  }
+
+  // Unlink a song from a rehearsal (admin only)
+  if (
+    (params = matchRoute("/api/bands/:bandId/rehearsals/:rehearsalId/songs/:songId", pathname)) &&
+    method === "DELETE"
+  ) {
+    const { user } = requireAuth(db, req);
+    const { band } = requireBandAdmin(db, user.id, params.bandId);
+    const rehearsal = db
+      .prepare("SELECT * FROM rehearsals WHERE id = ? AND band_id = ?")
+      .get(params.rehearsalId, band.id);
+    if (!rehearsal) throw new HttpError(404, "Rehearsal not found.");
+    db.prepare("DELETE FROM rehearsal_songs WHERE rehearsal_id = ? AND song_id = ?").run(
+      rehearsal.id,
+      params.songId
+    );
+    const updatedReh = db.prepare("SELECT * FROM rehearsals WHERE id = ?").get(rehearsal.id);
+    return sendJson(res, 200, { rehearsal: buildRehearsalPayload(db, updatedReh, user.id) });
+  }
+
+  // --- BAND TEAM CHAT ---
+  if ((params = matchRoute("/api/bands/:bandId/messages", pathname)) && method === "GET") {
+    const { user } = requireAuth(db, req);
+    const { band } = requireBandMember(db, user.id, params.bandId);
+    if (query.get("markRead") === "1") {
+      db.prepare(
+        "UPDATE notifications SET read_at = ? WHERE user_id = ? AND band_id = ? AND read_at IS NULL AND kind IN ('message', 'band_update')"
+      ).run(new Date().toISOString(), user.id, band.id);
+    }
+    const rows = db
+      .prepare(
+        `
+        SELECT m.*, u.display_name AS sender_name, bm.role AS sender_role
+        FROM band_messages m
+        LEFT JOIN users u ON u.id = m.sender_id
+        LEFT JOIN band_memberships bm ON bm.band_id = m.band_id AND bm.user_id = m.sender_id
+        WHERE m.band_id = ?
+        ORDER BY m.created_at ASC
+        LIMIT 200
+      `
+      )
+      .all(band.id);
+    return sendJson(res, 200, { messages: rows.map(serializeBandMessage) });
+  }
+
+  if ((params = matchRoute("/api/bands/:bandId/messages", pathname)) && method === "POST") {
+    const { user } = requireAuth(db, req);
+    const { band } = requireBandMember(db, user.id, params.bandId);
+    const body = await readJsonBody(req);
+    const text = cleanString(body.body, 2000);
+    if (!text) {
+      throw new HttpError(400, "Message cannot be empty.", { body: "Write a message first." });
+    }
+    const id = generateId();
+    const now = new Date().toISOString();
+    db.prepare(
+      `
+      INSERT INTO band_messages (id, band_id, sender_id, kind, body, created_at)
+      VALUES (?, ?, ?, 'message', ?, ?)
+    `
+    ).run(id, band.id, user.id, text, now);
+
+    const preview = text.length > 110 ? `${text.slice(0, 107)}...` : text;
+    notifyBandMembers(
+      db,
+      band.id,
+      user.id,
+      "message",
+      `${user.display_name} in ${band.name}`,
+      preview,
+      `/bands/${band.id}?tab=chat`
+    );
+
+    const row = db
+      .prepare(
+        `
+        SELECT m.*, u.display_name AS sender_name, bm.role AS sender_role
+        FROM band_messages m
+        LEFT JOIN users u ON u.id = m.sender_id
+        LEFT JOIN band_memberships bm ON bm.band_id = m.band_id AND bm.user_id = m.sender_id
+        WHERE m.id = ?
+      `
+      )
+      .get(id);
+    return sendJson(res, 201, { message: serializeBandMessage(row) });
+  }
+
+  if ((params = matchRoute("/api/bands/:bandId/messages/read", pathname)) && method === "POST") {
+    const { user } = requireAuth(db, req);
+    const { band } = requireBandMember(db, user.id, params.bandId);
+    db.prepare(
+      "UPDATE notifications SET read_at = ? WHERE user_id = ? AND band_id = ? AND read_at IS NULL AND kind IN ('message', 'band_update')"
+    ).run(new Date().toISOString(), user.id, band.id);
+    return sendJson(res, 200, { ok: true });
+  }
+
+  // --- ATTENDANCE ---
+  if (
+    (params = matchRoute("/api/bands/:bandId/rehearsals/:rehearsalId/attendance", pathname)) &&
+    method === "PUT"
+  ) {
+    const { user } = requireAuth(db, req);
+    const { band } = requireBandMember(db, user.id, params.bandId);
+    const rehearsal = db
+      .prepare("SELECT * FROM rehearsals WHERE id = ? AND band_id = ?")
+      .get(params.rehearsalId, band.id);
+    if (!rehearsal) throw new HttpError(404, "Rehearsal not found.");
+    if (rehearsal.status === "cancelled") {
+      throw new HttpError(400, "Cannot update attendance for a cancelled rehearsal.");
+    }
+
+    const body = await readJsonBody(req);
+    const response = cleanString(body.response, 20).toLowerCase();
+    if (!["attending", "unavailable"].includes(response)) {
+      throw new HttpError(400, "Response must be 'attending' or 'unavailable'.");
+    }
+
+    const now = new Date().toISOString();
+    db.prepare(
+      `
+      INSERT INTO attendance (id, rehearsal_id, user_id, response, updated_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(rehearsal_id, user_id)
+      DO UPDATE SET response = excluded.response, updated_at = excluded.updated_at
+    `
+    ).run(generateId(), rehearsal.id, user.id, response, now);
+
+    return sendJson(res, 200, { rehearsal: buildRehearsalPayload(db, rehearsal, user.id) });
+  }
+
+  throw new HttpError(404, "API endpoint not found.");
+}
