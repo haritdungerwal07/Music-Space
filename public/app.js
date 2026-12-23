@@ -81,8 +81,8 @@ function startSyncLoop() {
       syncRafId = null;
       return;
     }
-    // Throttle to ~15fps on mobile for silky scrolling & lower battery usage
-    if (ts - lastTick >= 66) {
+    // Throttle to ~30fps for smooth progress & lyrics tracking
+    if (ts - lastTick >= 33) {
       lastTick = ts;
       playerState.currentTime = activeAudio.currentTime;
       updatePlayerProgress();
