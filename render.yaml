@@ -3,13 +3,17 @@ services:
     name: musicspace
     runtime: node
     plan: free
-    buildCommand: "echo 'Zero build step — pure Node.js'"
+    buildCommand: "npm install"
     startCommand: "node --no-warnings src/server.js"
     healthCheckPath: /api/health
     envVars:
+      - key: NODE_VERSION
+        value: "24"
       - key: NODE_ENV
         value: production
       - key: HOST
         value: 0.0.0.0
+      - key: DATABASE_URL
+        sync: false
       - key: SEED_DEMO
-        value: "true"
+        value: "false"

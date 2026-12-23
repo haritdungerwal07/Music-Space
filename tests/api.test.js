@@ -1,10 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { openDatabase } from "../src/db.js";
+import { convertPlaceholders } from "../src/db-adapter.js";
 import { createApp } from "../src/app.js";
 
 async function startTestServer() {
-  const db = openDatabase(":memory:");
+  const db = await openDatabase(":memory:");
   const server = createApp(db);
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address();
@@ -31,7 +32,12 @@ async function startTestServer() {
     return { status: res.status, json, cookie: nextCookie, setCookie };
   }
 
-  return { db, server, req, close: () => new Promise((r) => server.close(() => { db.close(); r(); })) };
+  return {
+    db,
+    server,
+    req,
+    close: () => new Promise((r) => server.close(async () => { await db.close(); r(); })),
+  };
 }
 
 test("Full MusicSpace MVP workflow, SQLite persistence, and cross-band security", async () => {
@@ -132,9 +138,10 @@ test("Full MusicSpace MVP workflow, SQLite persistence, and cross-band security"
     assert.equal(eveJoin.status, 400);
 
     // Expired invite rejected directly in SQLite
-    ctx.db.prepare(
-      "INSERT INTO invitations (id, band_id, code, created_by, expires_at, revoked_at, max_uses, used_count, created_at) VALUES (?, ?, ?, ?, ?, NULL, NULL, 0, ?)"
-    ).run("exp-inv", bandId, "EXPIRED-CODE", alice.json.user.id, "2020-01-01T00:00:00.000Z", "2019-12-01T00:00:00.000Z");
+    await ctx.db.run(
+      "INSERT INTO invitations (id, band_id, code, created_by, expires_at, revoked_at, max_uses, used_count, created_at) VALUES (?, ?, ?, ?, ?, NULL, NULL, 0, ?)",
+      "exp-inv", bandId, "EXPIRED-CODE", alice.json.user.id, "2020-01-01T00:00:00.000Z", "2019-12-01T00:00:00.000Z"
+    );
     const eveExp = await ctx.req("POST", "/api/invitations/EXPIRED-CODE/accept", { cookie: eve.cookie });
     assert.equal(eveExp.status, 400);
 
@@ -430,4 +437,21 @@ test("Full MusicSpace MVP workflow, SQLite persistence, and cross-band security"
   } finally {
     await ctx.close();
   }
+});
+
+test("PostgreSQL/Supabase placeholder converter skips quoted strings and comments", () => {
+  const sql = `
+    -- ignore ? in comment
+    SELECT * FROM songs
+    WHERE band_id = ? AND title != 'Why?' AND notes != 'It''s fine?' /* block ? */
+    AND created_by = ?
+  `;
+  const pg = convertPlaceholders(sql);
+  assert.ok(pg.includes("WHERE band_id = $1"));
+  assert.ok(pg.includes("title != 'Why?'"));
+  assert.ok(pg.includes("notes != 'It''s fine?'"));
+  assert.ok(pg.includes("-- ignore ? in comment"));
+  assert.ok(pg.includes("/* block ? */"));
+  assert.ok(pg.includes("AND created_by = $2"));
+  assert.ok(!pg.includes("$3"));
 });

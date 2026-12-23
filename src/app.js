@@ -106,58 +106,54 @@ async function readJsonBody(req, maxBytes = 1024 * 256) {
   });
 }
 
-function getAuthContext(db, req) {
+async function getAuthContext(db, req) {
   const cookies = parseCookies(req.headers.cookie);
   const rawToken = cookies[SESSION_COOKIE];
   if (!rawToken) return null;
   const tokenHash = hashToken(rawToken);
-  const row = db
-    .prepare(
+  const row = await db.get(
       `
       SELECT s.id AS session_id, s.expires_at, u.*
       FROM sessions s
       JOIN users u ON u.id = s.user_id
       WHERE s.token_hash = ?
     `
-    )
-    .get(tokenHash);
+    , tokenHash);
   if (!row) return null;
   if (new Date(row.expires_at).getTime() <= Date.now()) {
-    db.prepare("DELETE FROM sessions WHERE id = ?").run(row.session_id);
+    await db.run("DELETE FROM sessions WHERE id = ?", row.session_id);
     return null;
   }
   return { sessionId: row.session_id, user: row };
 }
 
-function createSession(db, userId) {
+async function createSession(db, userId) {
   const token = generateToken(32);
   const tokenHash = hashToken(token);
   const now = new Date();
   const expiresAt = new Date(now.getTime() + SESSION_TTL_MS).toISOString();
-  db.prepare(
+  await db.run(
     "INSERT INTO sessions (id, user_id, token_hash, expires_at, created_at) VALUES (?, ?, ?, ?, ?)"
-  ).run(generateId(), userId, tokenHash, expiresAt, now.toISOString());
+  , generateId(), userId, tokenHash, expiresAt, now.toISOString());
   return token;
 }
 
-function requireAuth(db, req) {
-  const ctx = getAuthContext(db, req);
+async function requireAuth(db, req) {
+  const ctx = await getAuthContext(db, req);
   if (!ctx) {
     throw new HttpError(401, "Please sign in to continue.");
   }
   return ctx;
 }
 
-function requireBandMember(db, userId, bandId) {
-  const band = db.prepare("SELECT * FROM bands WHERE id = ?").get(bandId);
+async function requireBandMember(db, userId, bandId) {
+  const band = await db.get("SELECT * FROM bands WHERE id = ?", bandId);
   if (!band) {
     throw new HttpError(404, "Band not found.");
   }
-  const membership = db
-    .prepare(
+  const membership = await db.get(
       "SELECT * FROM band_memberships WHERE band_id = ? AND user_id = ? AND status = 'active'"
-    )
-    .get(bandId, userId);
+    , bandId, userId);
   if (!membership) {
     throw new HttpError(403, "You do not have access to this band workspace.");
   }
@@ -168,99 +164,85 @@ function isAdminRole(role) {
   return role === "owner" || role === "admin";
 }
 
-function requireBandAdmin(db, userId, bandId) {
-  const { band, membership } = requireBandMember(db, userId, bandId);
+async function requireBandAdmin(db, userId, bandId) {
+  const { band, membership } = await requireBandMember(db, userId, bandId);
   if (!isAdminRole(membership.role)) {
     throw new HttpError(403, "Only band administrators can perform this action.");
   }
   return { band, membership };
 }
 
-function notifyUser(db, userId, actorId, bandId, kind, title, body, link) {
+async function notifyUser(db, userId, actorId, bandId, kind, title, body, link) {
   if (!userId || userId === actorId) return;
-  db.prepare(
+  await db.run(
     `
     INSERT INTO notifications (id, user_id, actor_id, band_id, kind, title, body, link, read_at, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
   `
-  ).run(generateId(), userId, actorId || null, bandId || null, kind, title, body || "", link || "", new Date().toISOString());
+  , generateId(), userId, actorId || null, bandId || null, kind, title, body || "", link || "", new Date().toISOString());
 }
 
-function notifyBandMembers(db, bandId, actorId, kind, title, body, link) {
-  const members = db
-    .prepare("SELECT user_id FROM band_memberships WHERE band_id = ? AND status = 'active'")
-    .all(bandId);
+async function notifyBandMembers(db, bandId, actorId, kind, title, body, link) {
+  const members = await db.all("SELECT user_id FROM band_memberships WHERE band_id = ? AND status = 'active'", bandId);
   for (const m of members) {
     if (m.user_id !== actorId) {
-      notifyUser(db, m.user_id, actorId, bandId, kind, title, body, link);
+      await notifyUser(db, m.user_id, actorId, bandId, kind, title, body, link);
     }
   }
 }
 
-function postSystemMessage(db, bandId, actorId, text, notifyTitle, link) {
+async function postSystemMessage(db, bandId, actorId, text, notifyTitle, link) {
   const now = new Date().toISOString();
-  db.prepare(
+  await db.run(
     `
     INSERT INTO band_messages (id, band_id, sender_id, kind, body, created_at)
     VALUES (?, ?, ?, 'system', ?, ?)
   `
-  ).run(generateId(), bandId, actorId || null, text, now);
-  notifyBandMembers(db, bandId, actorId, "band_update", notifyTitle, text, link || `/bands/${bandId}?tab=chat`);
+  , generateId(), bandId, actorId || null, text, now);
+  await notifyBandMembers(db, bandId, actorId, "band_update", notifyTitle, text, link || `/bands/${bandId}?tab=chat`);
 }
 
-function getBandUnreadChatMap(db, userId) {
-  const rows = db
-    .prepare(
+async function getBandUnreadChatMap(db, userId) {
+  const rows = await db.all(
       `
       SELECT band_id, COUNT(*) AS c
       FROM notifications
       WHERE user_id = ? AND read_at IS NULL AND kind IN ('message', 'band_update') AND band_id IS NOT NULL
       GROUP BY band_id
     `
-    )
-    .all(userId);
+    , userId);
   const out = {};
   for (const r of rows) out[r.band_id] = r.c;
   return out;
 }
 
-function getConnectionState(db, meId, otherId) {
-  const accepted = db
-    .prepare(
+async function getConnectionState(db, meId, otherId) {
+  const accepted = await db.get(
       `
       SELECT 1 FROM follows
       WHERE status = 'accepted'
         AND ((follower_id = ? AND following_id = ?) OR (follower_id = ? AND following_id = ?))
       LIMIT 1
     `
-    )
-    .get(meId, otherId, otherId, meId);
+    , meId, otherId, otherId, meId);
   if (accepted) return "connected";
 
-  const outgoing = db
-    .prepare("SELECT 1 FROM follows WHERE follower_id = ? AND following_id = ? AND status = 'pending'")
-    .get(meId, otherId);
+  const outgoing = await db.get("SELECT 1 FROM follows WHERE follower_id = ? AND following_id = ? AND status = 'pending'", meId, otherId);
   if (outgoing) return "requested";
 
-  const incoming = db
-    .prepare("SELECT 1 FROM follows WHERE follower_id = ? AND following_id = ? AND status = 'pending'")
-    .get(otherId, meId);
+  const incoming = await db.get("SELECT 1 FROM follows WHERE follower_id = ? AND following_id = ? AND status = 'pending'", otherId, meId);
   if (incoming) return "incoming";
 
   return "none";
 }
 
-function areConnected(db, userA, userB) {
-  return getConnectionState(db, userA, userB) === "connected";
+async function areConnected(db, userA, userB) {
+  return await getConnectionState(db, userA, userB) === "connected";
 }
 
-function getDmSummaryCounts(db, userId) {
-  const dmUnread = db
-    .prepare("SELECT COUNT(*) AS c FROM direct_messages WHERE recipient_id = ? AND read_at IS NULL")
-    .get(userId).c;
-  const pendingRequests = db
-    .prepare("SELECT COUNT(*) AS c FROM follows WHERE following_id = ? AND status = 'pending'")
-    .get(userId).c;
+async function getDmSummaryCounts(db, userId) {
+  const dmUnread = (await db.get("SELECT COUNT(*) AS c FROM direct_messages WHERE recipient_id = ? AND read_at IS NULL", userId)).c;
+  const pendingRequests = (await db.get("SELECT COUNT(*) AS c FROM follows WHERE following_id = ? AND status = 'pending'", userId)).c;
   return { dmUnread, pendingRequests };
 }
 
@@ -330,17 +312,15 @@ function computeMatchScore(me, meSongGenres, candidate) {
   return { score, reasons: reasons.slice(0, 3) };
 }
 
-function getUserSongGenres(db, userId) {
-  return db
-    .prepare(
+async function getUserSongGenres(db, userId) {
+  return (await db.all(
       `
       SELECT DISTINCT s.genre
       FROM songs s
       JOIN band_memberships bm ON bm.band_id = s.band_id
       WHERE bm.user_id = ? AND bm.status = 'active' AND s.genre != ''
     `
-    )
-    .all(userId)
+    , userId))
     .map((r) => r.genre);
 }
 
@@ -357,9 +337,8 @@ function serializeBandMessage(row) {
   };
 }
 
-function buildRehearsalPayload(db, rehearsalRow, currentUserId) {
-  const linkedSongs = db
-    .prepare(
+async function buildRehearsalPayload(db, rehearsalRow, currentUserId) {
+  const linkedSongs = (await db.all(
       `
       SELECT s.*
       FROM rehearsal_songs rs
@@ -367,12 +346,10 @@ function buildRehearsalPayload(db, rehearsalRow, currentUserId) {
       WHERE rs.rehearsal_id = ?
       ORDER BY s.title ASC
     `
-    )
-    .all(rehearsalRow.id)
+    , rehearsalRow.id))
     .map(serializeSong);
 
-  const members = db
-    .prepare(
+  const members = await db.all(
       `
       SELECT u.id, u.display_name, u.instruments, bm.role,
              COALESCE(a.response, 'pending') AS response,
@@ -385,8 +362,7 @@ function buildRehearsalPayload(db, rehearsalRow, currentUserId) {
         CASE bm.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END,
         u.display_name ASC
     `
-    )
-    .all(rehearsalRow.id, rehearsalRow.band_id);
+    , rehearsalRow.id, rehearsalRow.band_id);
 
   const totals = { attending: 0, unavailable: 0, pending: 0 };
   let myResponse = "pending";
@@ -443,11 +419,11 @@ function getInvitationState(inv) {
   return { valid: true, reason: null };
 }
 
-function uniqueBandSlug(db, name) {
+async function uniqueBandSlug(db, name) {
   const base = slugify(name);
   let candidate = base;
   let n = 2;
-  while (db.prepare("SELECT 1 FROM bands WHERE slug = ?").get(candidate)) {
+  while (await db.get("SELECT 1 FROM bands WHERE slug = ?", candidate)) {
     candidate = `${base}-${n}`;
     n += 1;
   }
@@ -656,10 +632,10 @@ function parseSongInput(body) {
   };
 }
 
-function insertSongRecord(db, bandId, userId, s) {
+async function insertSongRecord(db, bandId, userId, s) {
   const id = generateId();
   const now = new Date().toISOString();
-  db.prepare(
+  await db.run(
     `
     INSERT INTO songs (
       id, band_id, title, artist, album, song_key, bpm, genre, difficulty, notes,
@@ -668,8 +644,7 @@ function insertSongRecord(db, bandId, userId, s) {
     )
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `
-  ).run(
-    id,
+  , id,
     bandId,
     s.title,
     s.artist,
@@ -689,10 +664,9 @@ function insertSongRecord(db, bandId, userId, s) {
     s.lyricsOffset,
     userId,
     now,
-    now
-  );
-  db.prepare("UPDATE bands SET updated_at = ? WHERE id = ?").run(now, bandId);
-  return db.prepare("SELECT * FROM songs WHERE id = ?").get(id);
+    now);
+  await db.run("UPDATE bands SET updated_at = ? WHERE id = ?", now, bandId);
+  return await db.get("SELECT * FROM songs WHERE id = ?", id);
 }
 
 async function searchInternetSongs(term) {
@@ -816,12 +790,12 @@ async function handleApi(db, req, res, method, pathname, query) {
   let params;
   // Health check
   if (method === "GET" && pathname === "/api/health") {
-    return sendJson(res, 200, { ok: true, db: "sqlite" });
+    return sendJson(res, 200, { ok: true, db: db.dialect });
   }
 
   // --- ONLINE MUSIC CATALOG SEARCH (iTunes Search API proxy) ---
   if (method === "GET" && pathname === "/api/music/search") {
-    requireAuth(db, req);
+    await requireAuth(db, req);
     const q = cleanString(query.get("q"), 120);
     if (q.length < 2) {
       throw new HttpError(400, "Enter at least 2 characters to search songs online.");
@@ -837,7 +811,7 @@ async function handleApi(db, req, res, method, pathname, query) {
 
   // --- ONLINE LYRICS LOOKUP (LRCLIB proxy) ---
   if (method === "GET" && pathname === "/api/music/lyrics") {
-    requireAuth(db, req);
+    await requireAuth(db, req);
     const title = cleanString(query.get("title"), 140);
     const artist = cleanString(query.get("artist"), 140);
     const album = cleanString(query.get("album"), 140);
@@ -879,7 +853,7 @@ async function handleApi(db, req, res, method, pathname, query) {
       throw new HttpError(400, "Please check the highlighted fields.", fieldErrors);
     }
 
-    const exists = db.prepare("SELECT id FROM users WHERE email = ?").get(email);
+    const exists = await db.get("SELECT id FROM users WHERE LOWER(email) = LOWER(?)", email);
     if (exists) {
       throw new HttpError(409, "An account with this email already exists.", {
         email: "Email is already registered.",
@@ -891,24 +865,22 @@ async function handleApi(db, req, res, method, pathname, query) {
     const instruments = cleanStringList(body.instruments, 10, 32);
     const genres = cleanStringList(body.genres, 10, 32);
 
-    db.prepare(
+    await db.run(
       `
       INSERT INTO users (id, email, password_hash, display_name, bio, instruments, genres, experience_level, location, interests, created_at, updated_at)
       VALUES (?, ?, ?, ?, '', ?, ?, '', '', '[]', ?, ?)
     `
-    ).run(
-      userId,
+    , userId,
       email,
       hashPassword(password),
       displayName,
       JSON.stringify(instruments),
       JSON.stringify(genres),
       now,
-      now
-    );
+      now);
 
-    const token = createSession(db, userId);
-    const userRow = db.prepare("SELECT * FROM users WHERE id = ?").get(userId);
+    const token = await createSession(db, userId);
+    const userRow = await db.get("SELECT * FROM users WHERE id = ?", userId);
     return sendJson(
       res,
       201,
@@ -929,12 +901,12 @@ async function handleApi(db, req, res, method, pathname, query) {
       throw new HttpError(400, "Please enter your email and password.", fieldErrors);
     }
 
-    const userRow = db.prepare("SELECT * FROM users WHERE email = ?").get(email);
+    const userRow = await db.get("SELECT * FROM users WHERE LOWER(email) = LOWER(?)", email);
     if (!userRow || !verifyPassword(password, userRow.password_hash)) {
       throw new HttpError(401, "Invalid email or password.");
     }
 
-    const token = createSession(db, userRow.id);
+    const token = await createSession(db, userRow.id);
     return sendJson(
       res,
       200,
@@ -944,22 +916,22 @@ async function handleApi(db, req, res, method, pathname, query) {
   }
 
   if (method === "POST" && pathname === "/api/auth/logout") {
-    const ctx = getAuthContext(db, req);
+    const ctx = await getAuthContext(db, req);
     if (ctx) {
-      db.prepare("DELETE FROM sessions WHERE id = ?").run(ctx.sessionId);
+      await db.run("DELETE FROM sessions WHERE id = ?", ctx.sessionId);
     }
     return sendJson(res, 200, { ok: true }, { "Set-Cookie": clearSessionCookie() });
   }
 
   if (method === "GET" && pathname === "/api/auth/me") {
-    const ctx = getAuthContext(db, req);
+    const ctx = await getAuthContext(db, req);
     if (!ctx) return sendJson(res, 200, { user: null });
     return sendJson(res, 200, { user: serializeUser(ctx.user) });
   }
 
   // --- PROFILE ---
   if (method === "PUT" && pathname === "/api/profile") {
-    const { user } = requireAuth(db, req);
+    const { user } = await requireAuth(db, req);
     const body = await readJsonBody(req);
 
     const displayName = cleanString(body.displayName, 80);
@@ -983,14 +955,13 @@ async function handleApi(db, req, res, method, pathname, query) {
     const isDiscoverable = body.isDiscoverable === undefined ? (user.is_discoverable === undefined ? 1 : user.is_discoverable) : body.isDiscoverable ? 1 : 0;
     const now = new Date().toISOString();
 
-    db.prepare(
+    await db.run(
       `
       UPDATE users
       SET display_name = ?, bio = ?, instruments = ?, genres = ?, experience_level = ?, location = ?, interests = ?, is_discoverable = ?, updated_at = ?
       WHERE id = ?
     `
-    ).run(
-      displayName,
+    , displayName,
       bio,
       JSON.stringify(instruments),
       JSON.stringify(genres),
@@ -999,35 +970,32 @@ async function handleApi(db, req, res, method, pathname, query) {
       JSON.stringify(interests),
       isDiscoverable,
       now,
-      user.id
-    );
-    const updated = db.prepare("SELECT * FROM users WHERE id = ?").get(user.id);
+      user.id);
+    const updated = await db.get("SELECT * FROM users WHERE id = ?", user.id);
     return sendJson(res, 200, { user: serializeUser(updated) });
   }
 
   // --- DISCOVER MUSICIANS & FOLLOWS ---
   if (method === "GET" && pathname === "/api/musicians") {
-    const { user } = requireAuth(db, req);
+    const { user } = await requireAuth(db, req);
     const q = cleanString(query.get("q"), 100).toLowerCase();
     const instFilter = cleanString(query.get("instrument"), 50).toLowerCase();
     const genreFilter = cleanString(query.get("genre"), 50).toLowerCase();
 
-    const meSongGenres = getUserSongGenres(db, user.id);
+    const meSongGenres = await getUserSongGenres(db, user.id);
     const followerCounts = new Map(
-      db.prepare("SELECT following_id, COUNT(*) AS c FROM follows WHERE status = 'accepted' GROUP BY following_id").all().map((r) => [r.following_id, r.c])
+      (await db.all("SELECT following_id, COUNT(*) AS c FROM follows WHERE status = 'accepted' GROUP BY following_id")).map((r) => [r.following_id, r.c])
     );
     const followingCounts = new Map(
-      db.prepare("SELECT follower_id, COUNT(*) AS c FROM follows WHERE status = 'accepted' GROUP BY follower_id").all().map((r) => [r.follower_id, r.c])
+      (await db.all("SELECT follower_id, COUNT(*) AS c FROM follows WHERE status = 'accepted' GROUP BY follower_id")).map((r) => [r.follower_id, r.c])
     );
 
-    const rows = db
-      .prepare("SELECT * FROM users WHERE id != ? AND is_discoverable = 1 ORDER BY display_name ASC")
-      .all(user.id);
+    const rows = await db.all("SELECT * FROM users WHERE id != ? AND is_discoverable = 1 ORDER BY display_name ASC", user.id);
 
-    let musicians = rows.map((row) => {
+    let musicians = await Promise.all(rows.map(async (row) => {
       const m = serializePublicMusician(row);
       const { score, reasons } = computeMatchScore(user, meSongGenres, row);
-      const connectionState = getConnectionState(db, user.id, row.id);
+      const connectionState = await getConnectionState(db, user.id, row.id);
       return {
         ...m,
         followerCount: followerCounts.get(row.id) || 0,
@@ -1037,7 +1005,7 @@ async function handleApi(db, req, res, method, pathname, query) {
         matchScore: score,
         matchReasons: reasons,
       };
-    });
+    }));
 
     if (q) {
       musicians = musicians.filter(
@@ -1086,14 +1054,13 @@ async function handleApi(db, req, res, method, pathname, query) {
   }
 
   if ((params = matchRoute("/api/musicians/:userId", pathname)) && method === "GET") {
-    const { user } = requireAuth(db, req);
-    const target = db.prepare("SELECT * FROM users WHERE id = ?").get(params.userId);
+    const { user } = await requireAuth(db, req);
+    const target = await db.get("SELECT * FROM users WHERE id = ?", params.userId);
     if (!target) throw new HttpError(404, "Musician profile not found.");
 
     const isSelf = target.id === user.id;
     const isBandmate = Boolean(
-      db
-        .prepare(
+      await db.get(
           `
           SELECT 1
           FROM band_memberships a
@@ -1101,18 +1068,17 @@ async function handleApi(db, req, res, method, pathname, query) {
           WHERE a.user_id = ? AND b.user_id = ? AND a.status = 'active' AND b.status = 'active'
           LIMIT 1
         `
-        )
-        .get(user.id, target.id)
+        , user.id, target.id)
     );
     if (!isSelf && !isBandmate && !target.is_discoverable) {
       throw new HttpError(403, "This musician profile is private.");
     }
 
-    const followerCount = db.prepare("SELECT COUNT(*) AS c FROM follows WHERE following_id = ? AND status = 'accepted'").get(target.id).c;
-    const followingCount = db.prepare("SELECT COUNT(*) AS c FROM follows WHERE follower_id = ? AND status = 'accepted'").get(target.id).c;
-    const connectionState = isSelf ? "self" : getConnectionState(db, user.id, target.id);
+    const followerCount = (await db.get("SELECT COUNT(*) AS c FROM follows WHERE following_id = ? AND status = 'accepted'", target.id)).c;
+    const followingCount = (await db.get("SELECT COUNT(*) AS c FROM follows WHERE follower_id = ? AND status = 'accepted'", target.id)).c;
+    const connectionState = isSelf ? "self" : await getConnectionState(db, user.id, target.id);
     const isFollowing = connectionState === "connected";
-    const meSongGenres = getUserSongGenres(db, user.id);
+    const meSongGenres = await getUserSongGenres(db, user.id);
     const { score, reasons } = isSelf
       ? { score: 0, reasons: [] }
       : computeMatchScore(user, meSongGenres, target);
@@ -1133,28 +1099,26 @@ async function handleApi(db, req, res, method, pathname, query) {
 
   // Send a follow request (or auto-accept if the other user already requested to follow me)
   if ((params = matchRoute("/api/musicians/:userId/follow", pathname)) && method === "POST") {
-    const { user } = requireAuth(db, req);
-    const target = db.prepare("SELECT * FROM users WHERE id = ?").get(params.userId);
+    const { user } = await requireAuth(db, req);
+    const target = await db.get("SELECT * FROM users WHERE id = ?", params.userId);
     if (!target) throw new HttpError(404, "Musician not found.");
     if (target.id === user.id) throw new HttpError(400, "You cannot follow yourself.");
 
-    const cur = getConnectionState(db, user.id, target.id);
+    const cur = await getConnectionState(db, user.id, target.id);
     const now = new Date().toISOString();
     let nextState = cur;
 
     if (cur === "none") {
-      db.prepare("INSERT INTO follows (follower_id, following_id, status, created_at) VALUES (?, ?, 'pending', ?)").run(
-        user.id,
+      await db.run("INSERT INTO follows (follower_id, following_id, status, created_at) VALUES (?, ?, 'pending', ?)", user.id,
         target.id,
-        now
-      );
+        now);
       nextState = "requested";
       const inst = safeJsonArray(user.instruments);
       const gen = safeJsonArray(user.genres);
       const detail = [inst.length ? `Plays ${inst.slice(0, 3).join(", ")}` : "", gen.length ? gen.slice(0, 3).join(", ") : ""]
         .filter(Boolean)
         .join(" · ");
-      notifyUser(
+      await notifyUser(
         db,
         target.id,
         user.id,
@@ -1166,11 +1130,11 @@ async function handleApi(db, req, res, method, pathname, query) {
       );
     } else if (cur === "incoming") {
       // Mutual intent: accept their incoming request immediately!
-      db.prepare(
+      await db.run(
         "UPDATE follows SET status = 'accepted' WHERE follower_id = ? AND following_id = ?"
-      ).run(target.id, user.id);
+      , target.id, user.id);
       nextState = "connected";
-      notifyUser(
+      await notifyUser(
         db,
         target.id,
         user.id,
@@ -1182,7 +1146,7 @@ async function handleApi(db, req, res, method, pathname, query) {
       );
     }
 
-    const followerCount = db.prepare("SELECT COUNT(*) AS c FROM follows WHERE following_id = ? AND status = 'accepted'").get(target.id).c;
+    const followerCount = (await db.get("SELECT COUNT(*) AS c FROM follows WHERE following_id = ? AND status = 'accepted'", target.id)).c;
     return sendJson(res, 200, {
       ok: true,
       connectionState: nextState,
@@ -1193,14 +1157,12 @@ async function handleApi(db, req, res, method, pathname, query) {
 
   // Cancel outgoing follow request OR disconnect/unfollow
   if ((params = matchRoute("/api/musicians/:userId/follow", pathname)) && method === "DELETE") {
-    const { user } = requireAuth(db, req);
-    db.prepare(
+    const { user } = await requireAuth(db, req);
+    await db.run(
       "DELETE FROM follows WHERE (follower_id = ? AND following_id = ?) OR (follower_id = ? AND following_id = ? AND status = 'accepted')"
-    ).run(user.id, params.userId, params.userId, user.id);
-    const followerCount = db
-      .prepare("SELECT COUNT(*) AS c FROM follows WHERE following_id = ? AND status = 'accepted'")
-      .get(params.userId).c;
-    const connectionState = getConnectionState(db, user.id, params.userId);
+    , user.id, params.userId, params.userId, user.id);
+    const followerCount = (await db.get("SELECT COUNT(*) AS c FROM follows WHERE following_id = ? AND status = 'accepted'", params.userId)).c;
+    const connectionState = await getConnectionState(db, user.id, params.userId);
     return sendJson(res, 200, {
       ok: true,
       connectionState,
@@ -1211,9 +1173,8 @@ async function handleApi(db, req, res, method, pathname, query) {
 
   // --- FOLLOW REQUESTS ---
   if (method === "GET" && pathname === "/api/follow-requests") {
-    const { user } = requireAuth(db, req);
-    const incoming = db
-      .prepare(
+    const { user } = await requireAuth(db, req);
+    const incoming = (await db.all(
         `
         SELECT u.*, f.created_at AS requested_at
         FROM follows f
@@ -1221,12 +1182,10 @@ async function handleApi(db, req, res, method, pathname, query) {
         WHERE f.following_id = ? AND f.status = 'pending'
         ORDER BY f.created_at DESC
       `
-      )
-      .all(user.id)
+      , user.id))
       .map((r) => ({ ...serializePublicMusician(r), requestedAt: r.requested_at }));
 
-    const outgoing = db
-      .prepare(
+    const outgoing = (await db.all(
         `
         SELECT u.*, f.created_at AS requested_at
         FROM follows f
@@ -1234,31 +1193,26 @@ async function handleApi(db, req, res, method, pathname, query) {
         WHERE f.follower_id = ? AND f.status = 'pending'
         ORDER BY f.created_at DESC
       `
-      )
-      .all(user.id)
+      , user.id))
       .map((r) => ({ ...serializePublicMusician(r), requestedAt: r.requested_at }));
 
     return sendJson(res, 200, { incoming, outgoing });
   }
 
   if ((params = matchRoute("/api/follow-requests/:followerId/accept", pathname)) && method === "POST") {
-    const { user } = requireAuth(db, req);
+    const { user } = await requireAuth(db, req);
     const followerId = params.followerId;
-    const reqRow = db
-      .prepare("SELECT * FROM follows WHERE follower_id = ? AND following_id = ? AND status = 'pending'")
-      .get(followerId, user.id);
+    const reqRow = await db.get("SELECT * FROM follows WHERE follower_id = ? AND following_id = ? AND status = 'pending'", followerId, user.id);
     if (!reqRow) throw new HttpError(404, "Pending follow request not found.");
 
-    db.prepare("UPDATE follows SET status = 'accepted' WHERE follower_id = ? AND following_id = ?").run(
-      followerId,
-      user.id
-    );
+    await db.run("UPDATE follows SET status = 'accepted' WHERE follower_id = ? AND following_id = ?", followerId,
+      user.id);
     // Mark matching follow_request notification read
-    db.prepare(
+    await db.run(
       "UPDATE notifications SET read_at = ? WHERE user_id = ? AND actor_id = ? AND kind = 'follow_request' AND read_at IS NULL"
-    ).run(new Date().toISOString(), user.id, followerId);
+    , new Date().toISOString(), user.id, followerId);
 
-    notifyUser(
+    await notifyUser(
       db,
       followerId,
       user.id,
@@ -1269,7 +1223,7 @@ async function handleApi(db, req, res, method, pathname, query) {
       `/messages?user=${user.id}`
     );
 
-    const peer = db.prepare("SELECT * FROM users WHERE id = ?").get(followerId);
+    const peer = await db.get("SELECT * FROM users WHERE id = ?", followerId);
     return sendJson(res, 200, {
       ok: true,
       connectionState: "connected",
@@ -1278,23 +1232,20 @@ async function handleApi(db, req, res, method, pathname, query) {
   }
 
   if ((params = matchRoute("/api/follow-requests/:followerId/decline", pathname)) && method === "POST") {
-    const { user } = requireAuth(db, req);
+    const { user } = await requireAuth(db, req);
     const followerId = params.followerId;
-    db.prepare("DELETE FROM follows WHERE follower_id = ? AND following_id = ? AND status = 'pending'").run(
-      followerId,
-      user.id
-    );
-    db.prepare(
+    await db.run("DELETE FROM follows WHERE follower_id = ? AND following_id = ? AND status = 'pending'", followerId,
+      user.id);
+    await db.run(
       "UPDATE notifications SET read_at = ? WHERE user_id = ? AND actor_id = ? AND kind = 'follow_request' AND read_at IS NULL"
-    ).run(new Date().toISOString(), user.id, followerId);
+    , new Date().toISOString(), user.id, followerId);
     return sendJson(res, 200, { ok: true });
   }
 
   // --- DIRECT MESSAGES (Connected musicians only) ---
   if (method === "GET" && pathname === "/api/messages/conversations") {
-    const { user } = requireAuth(db, req);
-    const peerRows = db
-      .prepare(
+    const { user } = await requireAuth(db, req);
+    const peerRows = await db.all(
         `
         SELECT DISTINCT u.*
         FROM follows f
@@ -1302,71 +1253,64 @@ async function handleApi(db, req, res, method, pathname, query) {
         WHERE f.status = 'accepted' AND (f.follower_id = ? OR f.following_id = ?)
         ORDER BY u.display_name ASC
       `
-      )
-      .all(user.id, user.id, user.id);
+      , user.id, user.id, user.id);
 
-    const conversations = peerRows
-      .map((peer) => {
-        const last = db
-          .prepare(
+    const conversations = (await Promise.all(peerRows
+      .map(async (peer) => {
+        const last = await db.get(
             `
             SELECT * FROM direct_messages
             WHERE (sender_id = ? AND recipient_id = ?) OR (sender_id = ? AND recipient_id = ?)
             ORDER BY created_at DESC
             LIMIT 1
           `
-          )
-          .get(user.id, peer.id, peer.id, user.id);
-        const unreadCount = db
-          .prepare(
+          , user.id, peer.id, peer.id, user.id);
+        const unreadCount = (await db.get(
             "SELECT COUNT(*) AS c FROM direct_messages WHERE sender_id = ? AND recipient_id = ? AND read_at IS NULL"
-          )
-          .get(peer.id, user.id).c;
+          , peer.id, user.id)).c;
         return {
           peer: serializePublicMusician(peer),
           lastMessage: last ? serializeDirectMessage(last) : null,
           unreadCount,
         };
-      })
+      })))
       .sort((a, b) => {
         const ta = a.lastMessage ? new Date(a.lastMessage.createdAt).getTime() : 0;
         const tb = b.lastMessage ? new Date(b.lastMessage.createdAt).getTime() : 0;
         return tb - ta || a.peer.displayName.localeCompare(b.peer.displayName);
       });
 
-    const { dmUnread, pendingRequests } = getDmSummaryCounts(db, user.id);
+    const { dmUnread, pendingRequests } = await getDmSummaryCounts(db, user.id);
     return sendJson(res, 200, { conversations, dmUnread, pendingRequests });
   }
 
   if ((params = matchRoute("/api/direct-messages/:userId", pathname)) && method === "GET") {
-    const { user } = requireAuth(db, req);
+    const { user } = await requireAuth(db, req);
     const peerId = params.userId;
-    const peer = db.prepare("SELECT * FROM users WHERE id = ?").get(peerId);
+    const peer = await db.get("SELECT * FROM users WHERE id = ?", peerId);
     if (!peer) throw new HttpError(404, "Musician not found.");
-    if (!areConnected(db, user.id, peerId)) {
+    if (!(await areConnected(db, user.id, peerId))) {
       throw new HttpError(403, "You can only message musicians you are connected with.");
     }
 
     if (query.get("markRead") === "1") {
       const now = new Date().toISOString();
-      db.prepare(
+      await db.run(
         "UPDATE direct_messages SET read_at = ? WHERE sender_id = ? AND recipient_id = ? AND read_at IS NULL"
-      ).run(now, peerId, user.id);
-      db.prepare(
+      , now, peerId, user.id);
+      await db.run(
         "UPDATE notifications SET read_at = ? WHERE user_id = ? AND actor_id = ? AND kind IN ('direct_message', 'follow_accepted') AND read_at IS NULL"
-      ).run(now, user.id, peerId);
+      , now, user.id, peerId);
     }
 
-    const rows = db
-      .prepare(
+    const rows = await db.all(
         `
         SELECT * FROM direct_messages
         WHERE (sender_id = ? AND recipient_id = ?) OR (sender_id = ? AND recipient_id = ?)
         ORDER BY created_at ASC
         LIMIT 200
       `
-      )
-      .all(user.id, peerId, peerId, user.id);
+      , user.id, peerId, peerId, user.id);
 
     return sendJson(res, 200, {
       peer: serializePublicMusician(peer),
@@ -1375,11 +1319,11 @@ async function handleApi(db, req, res, method, pathname, query) {
   }
 
   if ((params = matchRoute("/api/direct-messages/:userId", pathname)) && method === "POST") {
-    const { user } = requireAuth(db, req);
+    const { user } = await requireAuth(db, req);
     const peerId = params.userId;
-    const peer = db.prepare("SELECT * FROM users WHERE id = ?").get(peerId);
+    const peer = await db.get("SELECT * FROM users WHERE id = ?", peerId);
     if (!peer) throw new HttpError(404, "Musician not found.");
-    if (!areConnected(db, user.id, peerId)) {
+    if (!(await areConnected(db, user.id, peerId))) {
       throw new HttpError(403, "Connect with this musician before sending a direct message.");
     }
 
@@ -1393,16 +1337,16 @@ async function handleApi(db, req, res, method, pathname, query) {
 
     const id = generateId();
     const now = new Date().toISOString();
-    db.prepare(
+    await db.run(
       `
       INSERT INTO direct_messages (id, sender_id, recipient_id, topic, body, read_at, created_at)
       VALUES (?, ?, ?, ?, ?, NULL, ?)
     `
-    ).run(id, user.id, peerId, topic, text, now);
+    , id, user.id, peerId, topic, text, now);
 
     const tLabel = topicDisplayLabel(topic);
     const preview = text.length > 110 ? `${text.slice(0, 107)}...` : text;
-    notifyUser(
+    await notifyUser(
       db,
       peerId,
       user.id,
@@ -1413,15 +1357,14 @@ async function handleApi(db, req, res, method, pathname, query) {
       `/messages?user=${user.id}`
     );
 
-    const row = db.prepare("SELECT * FROM direct_messages WHERE id = ?").get(id);
+    const row = await db.get("SELECT * FROM direct_messages WHERE id = ?", id);
     return sendJson(res, 201, { message: serializeDirectMessage(row) });
   }
 
   // --- NOTIFICATIONS ---
   if (method === "GET" && pathname === "/api/notifications") {
-    const { user } = requireAuth(db, req);
-    const items = db
-      .prepare(
+    const { user } = await requireAuth(db, req);
+    const items = (await db.all(
         `
         SELECT n.*, u.display_name AS actor_name, b.name AS band_name
         FROM notifications n
@@ -1431,8 +1374,7 @@ async function handleApi(db, req, res, method, pathname, query) {
         ORDER BY n.created_at DESC
         LIMIT 40
       `
-      )
-      .all(user.id)
+      , user.id))
       .map((n) => ({
         id: n.id,
         kind: n.kind,
@@ -1446,11 +1388,9 @@ async function handleApi(db, req, res, method, pathname, query) {
         readAt: n.read_at,
         createdAt: n.created_at,
       }));
-    const unreadCount = db
-      .prepare("SELECT COUNT(*) AS c FROM notifications WHERE user_id = ? AND read_at IS NULL")
-      .get(user.id).c;
-    const bandUnread = getBandUnreadChatMap(db, user.id);
-    const { dmUnread, pendingRequests } = getDmSummaryCounts(db, user.id);
+    const unreadCount = (await db.get("SELECT COUNT(*) AS c FROM notifications WHERE user_id = ? AND read_at IS NULL", user.id)).c;
+    const bandUnread = await getBandUnreadChatMap(db, user.id);
+    const { dmUnread, pendingRequests } = await getDmSummaryCounts(db, user.id);
     return sendJson(res, 200, {
       notifications: items,
       unreadCount,
@@ -1461,30 +1401,25 @@ async function handleApi(db, req, res, method, pathname, query) {
   }
 
   if (method === "POST" && pathname === "/api/notifications/read-all") {
-    const { user } = requireAuth(db, req);
-    db.prepare("UPDATE notifications SET read_at = ? WHERE user_id = ? AND read_at IS NULL").run(
-      new Date().toISOString(),
-      user.id
-    );
+    const { user } = await requireAuth(db, req);
+    await db.run("UPDATE notifications SET read_at = ? WHERE user_id = ? AND read_at IS NULL", new Date().toISOString(),
+      user.id);
     return sendJson(res, 200, { ok: true });
   }
 
   if ((params = matchRoute("/api/notifications/:notifId/read", pathname)) && method === "POST") {
-    const { user } = requireAuth(db, req);
-    db.prepare("UPDATE notifications SET read_at = ? WHERE id = ? AND user_id = ?").run(
-      new Date().toISOString(),
+    const { user } = await requireAuth(db, req);
+    await db.run("UPDATE notifications SET read_at = ? WHERE id = ? AND user_id = ?", new Date().toISOString(),
       params.notifId,
-      user.id
-    );
+      user.id);
     return sendJson(res, 200, { ok: true });
   }
 
   // --- DASHBOARD ---
   if (method === "GET" && pathname === "/api/dashboard") {
-    const { user } = requireAuth(db, req);
-    const unreadMap = getBandUnreadChatMap(db, user.id);
-    const bands = db
-      .prepare(
+    const { user } = await requireAuth(db, req);
+    const unreadMap = await getBandUnreadChatMap(db, user.id);
+    const bands = (await db.all(
         `
         SELECT b.*, bm.role,
                (SELECT COUNT(*) FROM band_memberships m WHERE m.band_id = b.id AND m.status = 'active') AS member_count,
@@ -1494,17 +1429,13 @@ async function handleApi(db, req, res, method, pathname, query) {
         WHERE bm.user_id = ? AND bm.status = 'active'
         ORDER BY b.updated_at DESC
       `
-      )
-      .all(user.id)
+      , user.id))
       .map((r) => ({ ...serializeBand(r), songCount: r.song_count, unreadCount: unreadMap[r.id] || 0 }));
 
-    const unreadNotifications = db
-      .prepare("SELECT COUNT(*) AS c FROM notifications WHERE user_id = ? AND read_at IS NULL")
-      .get(user.id).c;
+    const unreadNotifications = (await db.get("SELECT COUNT(*) AS c FROM notifications WHERE user_id = ? AND read_at IS NULL", user.id)).c;
 
     const nowIso = new Date().toISOString();
-    const upcomingRows = db
-      .prepare(
+    const upcomingRows = await db.all(
         `
         SELECT r.*, b.name AS band_name,
                COALESCE(a.response, 'pending') AS my_response
@@ -1516,8 +1447,7 @@ async function handleApi(db, req, res, method, pathname, query) {
         ORDER BY r.starts_at ASC
         LIMIT 8
       `
-      )
-      .all(user.id, user.id, nowIso);
+      , user.id, user.id, nowIso);
 
     const upcomingRehearsals = upcomingRows.map((r) => ({
       id: r.id,
@@ -1540,10 +1470,9 @@ async function handleApi(db, req, res, method, pathname, query) {
 
   // --- BANDS ---
   if (method === "GET" && pathname === "/api/bands") {
-    const { user } = requireAuth(db, req);
-    const unreadMap = getBandUnreadChatMap(db, user.id);
-    const bands = db
-      .prepare(
+    const { user } = await requireAuth(db, req);
+    const unreadMap = await getBandUnreadChatMap(db, user.id);
+    const bands = (await db.all(
         `
         SELECT b.*, bm.role,
                (SELECT COUNT(*) FROM band_memberships m WHERE m.band_id = b.id AND m.status = 'active') AS member_count,
@@ -1553,18 +1482,15 @@ async function handleApi(db, req, res, method, pathname, query) {
         WHERE bm.user_id = ? AND bm.status = 'active'
         ORDER BY b.updated_at DESC
       `
-      )
-      .all(user.id)
+      , user.id))
       .map((r) => ({ ...serializeBand(r), songCount: r.song_count, unreadCount: unreadMap[r.id] || 0 }));
 
-    const unreadNotifications = db
-      .prepare("SELECT COUNT(*) AS c FROM notifications WHERE user_id = ? AND read_at IS NULL")
-      .get(user.id).c;
+    const unreadNotifications = (await db.get("SELECT COUNT(*) AS c FROM notifications WHERE user_id = ? AND read_at IS NULL", user.id)).c;
     return sendJson(res, 200, { bands });
   }
 
   if (method === "POST" && pathname === "/api/bands") {
-    const { user } = requireAuth(db, req);
+    const { user } = await requireAuth(db, req);
     const body = await readJsonBody(req);
     const name = cleanString(body.name, 80);
     if (!name || name.length < 2) {
@@ -1575,41 +1501,37 @@ async function handleApi(db, req, res, method, pathname, query) {
     const description = cleanString(body.description, 600);
     const genres = cleanStringList(body.genres, 10, 40);
     const bandId = generateId();
-    const slug = uniqueBandSlug(db, name);
+    const slug = await uniqueBandSlug(db, name);
     const now = new Date().toISOString();
 
-    db.exec("BEGIN IMMEDIATE");
-    try {
-      db.prepare(
+    await db.tx(async (tx) => {
+      await tx.run(
         `
         INSERT INTO bands (id, slug, name, description, genres, created_by, status, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)
-      `
-      ).run(bandId, slug, name, description, JSON.stringify(genres), user.id, now, now);
+      `,
+        bandId, slug, name, description, JSON.stringify(genres), user.id, now, now
+      );
 
-      db.prepare(
+      await tx.run(
         `
         INSERT INTO band_memberships (id, band_id, user_id, role, status, joined_at)
         VALUES (?, ?, ?, 'owner', 'active', ?)
-      `
-      ).run(generateId(), bandId, user.id, now);
-      db.exec("COMMIT");
-    } catch (e) {
-      db.exec("ROLLBACK");
-      throw e;
-    }
+      `,
+        generateId(), bandId, user.id, now
+      );
+    });
 
-    const row = db.prepare("SELECT * FROM bands WHERE id = ?").get(bandId);
+    const row = await db.get("SELECT * FROM bands WHERE id = ?", bandId);
     return sendJson(res, 201, { band: serializeBand(row, "owner", 1) });
   }
 
   // GET /api/bands/:bandId
   if ((params = matchRoute("/api/bands/:bandId", pathname)) && method === "GET") {
-    const { user } = requireAuth(db, req);
-    const { band, membership } = requireBandMember(db, user.id, params.bandId);
+    const { user } = await requireAuth(db, req);
+    const { band, membership } = await requireBandMember(db, user.id, params.bandId);
 
-    const members = db
-      .prepare(
+    const members = (await db.all(
         `
         SELECT u.id, u.display_name, u.bio, u.instruments, u.genres, u.experience_level, u.location,
                bm.role, bm.joined_at
@@ -1620,8 +1542,7 @@ async function handleApi(db, req, res, method, pathname, query) {
           CASE bm.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END,
           u.display_name ASC
       `
-      )
-      .all(band.id)
+      , band.id))
       .map((m) => ({
         userId: m.id,
         displayName: m.display_name,
@@ -1634,21 +1555,17 @@ async function handleApi(db, req, res, method, pathname, query) {
         joinedAt: m.joined_at,
       }));
 
-    const songs = db
-      .prepare("SELECT * FROM songs WHERE band_id = ? ORDER BY updated_at DESC, title ASC")
-      .all(band.id)
+    const songs = (await db.all("SELECT * FROM songs WHERE band_id = ? ORDER BY updated_at DESC, title ASC", band.id))
       .map(serializeSong);
 
-    const rehearsals = db
-      .prepare("SELECT * FROM rehearsals WHERE band_id = ? ORDER BY starts_at ASC")
-      .all(band.id)
-      .map((r) => buildRehearsalPayload(db, r, user.id));
+    const rehearsals = await Promise.all(
+      (await db.all("SELECT * FROM rehearsals WHERE band_id = ? ORDER BY starts_at ASC", band.id))
+        .map((r) => buildRehearsalPayload(db, r, user.id))
+    );
 
     let invitations = [];
     if (isAdminRole(membership.role)) {
-      invitations = db
-        .prepare("SELECT * FROM invitations WHERE band_id = ? ORDER BY created_at DESC LIMIT 20")
-        .all(band.id)
+      invitations = (await db.all("SELECT * FROM invitations WHERE band_id = ? ORDER BY created_at DESC LIMIT 20", band.id))
         .map((inv) => {
           const st = getInvitationState(inv);
           return {
@@ -1664,11 +1581,9 @@ async function handleApi(db, req, res, method, pathname, query) {
         });
     }
 
-    const unreadChatCount = db
-      .prepare(
+    const unreadChatCount = (await db.get(
         "SELECT COUNT(*) AS c FROM notifications WHERE user_id = ? AND band_id = ? AND read_at IS NULL AND kind IN ('message', 'band_update')"
-      )
-      .get(user.id, band.id).c;
+      , user.id, band.id)).c;
 
     return sendJson(res, 200, {
       band: serializeBand(band, membership.role, members.length),
@@ -1682,8 +1597,8 @@ async function handleApi(db, req, res, method, pathname, query) {
 
   // PUT /api/bands/:bandId
   if ((params = matchRoute("/api/bands/:bandId", pathname)) && method === "PUT") {
-    const { user } = requireAuth(db, req);
-    const { band, membership } = requireBandAdmin(db, user.id, params.bandId);
+    const { user } = await requireAuth(db, req);
+    const { band, membership } = await requireBandAdmin(db, user.id, params.bandId);
     const body = await readJsonBody(req);
     const name = cleanString(body.name, 80);
     if (!name || name.length < 2) {
@@ -1695,24 +1610,20 @@ async function handleApi(db, req, res, method, pathname, query) {
     const genres = cleanStringList(body.genres, 10, 40);
     const now = new Date().toISOString();
 
-    db.prepare("UPDATE bands SET name = ?, description = ?, genres = ?, updated_at = ? WHERE id = ?").run(
-      name,
+    await db.run("UPDATE bands SET name = ?, description = ?, genres = ?, updated_at = ? WHERE id = ?", name,
       description,
       JSON.stringify(genres),
       now,
-      band.id
-    );
-    const updated = db.prepare("SELECT * FROM bands WHERE id = ?").get(band.id);
-    const count = db
-      .prepare("SELECT COUNT(*) AS c FROM band_memberships WHERE band_id = ? AND status = 'active'")
-      .get(band.id).c;
+      band.id);
+    const updated = await db.get("SELECT * FROM bands WHERE id = ?", band.id);
+    const count = (await db.get("SELECT COUNT(*) AS c FROM band_memberships WHERE band_id = ? AND status = 'active'", band.id)).c;
     return sendJson(res, 200, { band: serializeBand(updated, membership.role, count) });
   }
 
   // --- INVITATIONS ---
   if ((params = matchRoute("/api/bands/:bandId/invitations", pathname)) && method === "POST") {
-    const { user } = requireAuth(db, req);
-    const { band } = requireBandAdmin(db, user.id, params.bandId);
+    const { user } = await requireAuth(db, req);
+    const { band } = await requireBandAdmin(db, user.id, params.bandId);
     const body = await readJsonBody(req);
 
     const daysRaw = Number(body.expiresInDays);
@@ -1725,12 +1636,12 @@ async function handleApi(db, req, res, method, pathname, query) {
     const id = generateId();
     const code = generateInviteCode();
 
-    db.prepare(
+    await db.run(
       `
       INSERT INTO invitations (id, band_id, code, created_by, expires_at, revoked_at, max_uses, used_count, created_at)
       VALUES (?, ?, ?, ?, ?, NULL, ?, 0, ?)
     `
-    ).run(id, band.id, code, user.id, expiresAt, maxUses, now.toISOString());
+    , id, band.id, code, user.id, expiresAt, maxUses, now.toISOString());
 
     return sendJson(res, 201, {
       invitation: {
@@ -1750,30 +1661,26 @@ async function handleApi(db, req, res, method, pathname, query) {
     (params = matchRoute("/api/bands/:bandId/invitations/:inviteId/revoke", pathname)) &&
     method === "POST"
   ) {
-    const { user } = requireAuth(db, req);
-    const { band } = requireBandAdmin(db, user.id, params.bandId);
-    const inv = db
-      .prepare("SELECT * FROM invitations WHERE id = ? AND band_id = ?")
-      .get(params.inviteId, band.id);
+    const { user } = await requireAuth(db, req);
+    const { band } = await requireBandAdmin(db, user.id, params.bandId);
+    const inv = await db.get("SELECT * FROM invitations WHERE id = ? AND band_id = ?", params.inviteId, band.id);
     if (!inv) throw new HttpError(404, "Invitation not found.");
     const now = new Date().toISOString();
-    db.prepare("UPDATE invitations SET revoked_at = ? WHERE id = ?").run(now, inv.id);
+    await db.run("UPDATE invitations SET revoked_at = ? WHERE id = ?", now, inv.id);
     return sendJson(res, 200, { ok: true, revokedAt: now });
   }
 
   // Public preview of invite code (returns band name + validity only — no private data)
   if ((params = matchRoute("/api/invitations/:code", pathname)) && method === "GET") {
     const code = cleanString(params.code, 100);
-    const inv = db
-      .prepare(
+    const inv = await db.get(
         `
         SELECT i.*, b.name AS band_name, b.description AS band_description
         FROM invitations i
         JOIN bands b ON b.id = i.band_id
         WHERE i.code = ?
       `
-      )
-      .get(code);
+      , code);
     const st = getInvitationState(inv);
     if (!st.valid) {
       return sendJson(res, 200, { valid: false, reason: st.reason });
@@ -1789,52 +1696,49 @@ async function handleApi(db, req, res, method, pathname, query) {
 
   // Join a band using invite code
   if ((params = matchRoute("/api/invitations/:code/accept", pathname)) && method === "POST") {
-    const { user } = requireAuth(db, req);
+    const { user } = await requireAuth(db, req);
     const code = cleanString(params.code, 100);
 
-    db.exec("BEGIN IMMEDIATE");
     let targetBandId;
     let alreadyMember = false;
-    try {
-      const inv = db.prepare("SELECT * FROM invitations WHERE code = ?").get(code);
+    await db.tx(async (tx) => {
+      const inv = await tx.get("SELECT * FROM invitations WHERE code = ?", code);
       const st = getInvitationState(inv);
       if (!st.valid) {
-        db.exec("ROLLBACK");
         throw new HttpError(400, st.reason);
       }
       targetBandId = inv.band_id;
-      const existing = db
-        .prepare("SELECT * FROM band_memberships WHERE band_id = ? AND user_id = ?")
-        .get(targetBandId, user.id);
+      const existing = await tx.get(
+        "SELECT * FROM band_memberships WHERE band_id = ? AND user_id = ?",
+        targetBandId,
+        user.id
+      );
 
       const now = new Date().toISOString();
       if (existing && existing.status === "active") {
         alreadyMember = true;
       } else if (existing) {
-        db.prepare(
-          "UPDATE band_memberships SET status = 'active', role = 'member', joined_at = ? WHERE id = ?"
-        ).run(now, existing.id);
-        db.prepare("UPDATE invitations SET used_count = used_count + 1 WHERE id = ?").run(inv.id);
+        await tx.run(
+          "UPDATE band_memberships SET status = 'active', role = 'member', joined_at = ? WHERE id = ?",
+          now,
+          existing.id
+        );
+        await tx.run("UPDATE invitations SET used_count = used_count + 1 WHERE id = ?", inv.id);
       } else {
-        db.prepare(
+        await tx.run(
           `
           INSERT INTO band_memberships (id, band_id, user_id, role, status, joined_at)
           VALUES (?, ?, ?, 'member', 'active', ?)
-        `
-        ).run(generateId(), targetBandId, user.id, now);
-        db.prepare("UPDATE invitations SET used_count = used_count + 1 WHERE id = ?").run(inv.id);
+        `,
+          generateId(), targetBandId, user.id, now
+        );
+        await tx.run("UPDATE invitations SET used_count = used_count + 1 WHERE id = ?", inv.id);
       }
-      db.exec("COMMIT");
-    } catch (e) {
-      try {
-        db.exec("ROLLBACK");
-      } catch {}
-      throw e;
-    }
+    });
 
-    const band = db.prepare("SELECT * FROM bands WHERE id = ?").get(targetBandId);
+    const band = await db.get("SELECT * FROM bands WHERE id = ?", targetBandId);
     if (!alreadyMember && band) {
-      postSystemMessage(
+      await postSystemMessage(
         db,
         band.id,
         user.id,
@@ -1854,15 +1758,13 @@ async function handleApi(db, req, res, method, pathname, query) {
     (params = matchRoute("/api/bands/:bandId/members/:userId", pathname)) &&
     method === "DELETE"
   ) {
-    const { user } = requireAuth(db, req);
-    const { band, membership } = requireBandMember(db, user.id, params.bandId);
+    const { user } = await requireAuth(db, req);
+    const { band, membership } = await requireBandMember(db, user.id, params.bandId);
     const targetUserId = params.userId;
 
-    const target = db
-      .prepare(
+    const target = await db.get(
         "SELECT * FROM band_memberships WHERE band_id = ? AND user_id = ? AND status = 'active'"
-      )
-      .get(band.id, targetUserId);
+      , band.id, targetUserId);
     if (!target) throw new HttpError(404, "Member not found in this band.");
 
     const isSelf = targetUserId === user.id;
@@ -1876,7 +1778,7 @@ async function handleApi(db, req, res, method, pathname, query) {
       );
     }
 
-    db.prepare("UPDATE band_memberships SET status = 'removed' WHERE id = ?").run(target.id);
+    await db.run("UPDATE band_memberships SET status = 'removed' WHERE id = ?", target.id);
     return sendJson(res, 200, { ok: true });
   }
 
@@ -1885,8 +1787,8 @@ async function handleApi(db, req, res, method, pathname, query) {
     (params = matchRoute("/api/bands/:bandId/transfer-ownership", pathname)) &&
     method === "POST"
   ) {
-    const { user } = requireAuth(db, req);
-    const { band, membership } = requireBandMember(db, user.id, params.bandId);
+    const { user } = await requireAuth(db, req);
+    const { band, membership } = await requireBandMember(db, user.id, params.bandId);
     if (membership.role !== "owner") {
       throw new HttpError(403, "Only the current band owner can transfer ownership.");
     }
@@ -1895,37 +1797,28 @@ async function handleApi(db, req, res, method, pathname, query) {
     if (newOwnerId === user.id) {
       throw new HttpError(400, "You already own this band.");
     }
-    const target = db
-      .prepare(
+    const target = await db.get(
         "SELECT * FROM band_memberships WHERE band_id = ? AND user_id = ? AND status = 'active'"
-      )
-      .get(band.id, newOwnerId);
+      , band.id, newOwnerId);
     if (!target) {
       throw new HttpError(404, "Target member not found in this band.");
     }
 
-    db.exec("BEGIN IMMEDIATE");
-    try {
-      db.prepare("UPDATE band_memberships SET role = 'member' WHERE id = ?").run(membership.id);
-      db.prepare("UPDATE band_memberships SET role = 'owner' WHERE id = ?").run(target.id);
-      db.exec("COMMIT");
-    } catch (e) {
-      db.exec("ROLLBACK");
-      throw e;
-    }
+    await db.tx(async (tx) => {
+      await tx.run("UPDATE band_memberships SET role = 'member' WHERE id = ?", membership.id);
+      await tx.run("UPDATE band_memberships SET role = 'owner' WHERE id = ?", target.id);
+    });
     return sendJson(res, 200, { ok: true });
   }
 
   // --- SONGS ---
   if ((params = matchRoute("/api/bands/:bandId/songs", pathname)) && method === "GET") {
-    const { user } = requireAuth(db, req);
-    const { band } = requireBandMember(db, user.id, params.bandId);
+    const { user } = await requireAuth(db, req);
+    const { band } = await requireBandMember(db, user.id, params.bandId);
     const q = cleanString(query.get("q"), 100).toLowerCase();
     const genre = cleanString(query.get("genre"), 40).toLowerCase();
 
-    let rows = db
-      .prepare("SELECT * FROM songs WHERE band_id = ? ORDER BY updated_at DESC, title ASC")
-      .all(band.id);
+    let rows = await db.all("SELECT * FROM songs WHERE band_id = ? ORDER BY updated_at DESC, title ASC", band.id);
 
     if (q) {
       rows = rows.filter(
@@ -1942,12 +1835,12 @@ async function handleApi(db, req, res, method, pathname, query) {
   }
 
   if ((params = matchRoute("/api/bands/:bandId/songs", pathname)) && method === "POST") {
-    const { user } = requireAuth(db, req);
-    const { band } = requireBandMember(db, user.id, params.bandId);
+    const { user } = await requireAuth(db, req);
+    const { band } = await requireBandMember(db, user.id, params.bandId);
     const body = await readJsonBody(req);
     const parsed = parseSongInput(body);
-    const row = insertSongRecord(db, band.id, user.id, parsed);
-    postSystemMessage(
+    const row = await insertSongRecord(db, band.id, user.id, parsed);
+    await postSystemMessage(
       db,
       band.id,
       user.id,
@@ -1959,18 +1852,16 @@ async function handleApi(db, req, res, method, pathname, query) {
   }
 
   if ((params = matchRoute("/api/bands/:bandId/songs/:songId", pathname)) && method === "PUT") {
-    const { user } = requireAuth(db, req);
-    const { band } = requireBandMember(db, user.id, params.bandId);
-    const existing = db
-      .prepare("SELECT * FROM songs WHERE id = ? AND band_id = ?")
-      .get(params.songId, band.id);
+    const { user } = await requireAuth(db, req);
+    const { band } = await requireBandMember(db, user.id, params.bandId);
+    const existing = await db.get("SELECT * FROM songs WHERE id = ? AND band_id = ?", params.songId, band.id);
     if (!existing) throw new HttpError(404, "Song not found.");
 
     const body = await readJsonBody(req);
     const s = parseSongInput(body);
     const now = new Date().toISOString();
 
-    db.prepare(
+    await db.run(
       `
       UPDATE songs
       SET title = ?, artist = ?, album = ?, song_key = ?, bpm = ?, genre = ?, difficulty = ?, notes = ?,
@@ -1978,8 +1869,7 @@ async function handleApi(db, req, res, method, pathname, query) {
           updated_at = ?
       WHERE id = ? AND band_id = ?
     `
-    ).run(
-      s.title,
+    , s.title,
       s.artist,
       s.album,
       s.songKey,
@@ -1997,10 +1887,9 @@ async function handleApi(db, req, res, method, pathname, query) {
       s.lyricsOffset !== null ? s.lyricsOffset : existing.lyrics_offset,
       now,
       existing.id,
-      band.id
-    );
+      band.id);
 
-    const row = db.prepare("SELECT * FROM songs WHERE id = ?").get(existing.id);
+    const row = await db.get("SELECT * FROM songs WHERE id = ?", existing.id);
     return sendJson(res, 200, { song: serializeSong(row) });
   }
 
@@ -2009,11 +1898,9 @@ async function handleApi(db, req, res, method, pathname, query) {
     (params = matchRoute("/api/bands/:bandId/songs/:songId/lyrics-sync", pathname)) &&
     method === "PATCH"
   ) {
-    const { user } = requireAuth(db, req);
-    const { band } = requireBandMember(db, user.id, params.bandId);
-    const existing = db
-      .prepare("SELECT id FROM songs WHERE id = ? AND band_id = ?")
-      .get(params.songId, band.id);
+    const { user } = await requireAuth(db, req);
+    const { band } = await requireBandMember(db, user.id, params.bandId);
+    const existing = await db.get("SELECT id FROM songs WHERE id = ? AND band_id = ?", params.songId, band.id);
     if (!existing) throw new HttpError(404, "Song not found.");
 
     const body = await readJsonBody(req);
@@ -2026,32 +1913,28 @@ async function handleApi(db, req, res, method, pathname, query) {
       lyricsOffset = Math.max(-600, Math.min(1800, Math.round(off * 100) / 100));
     }
     const now = new Date().toISOString();
-    db.prepare("UPDATE songs SET lyrics_offset = ?, updated_at = ? WHERE id = ? AND band_id = ?").run(
-      lyricsOffset,
+    await db.run("UPDATE songs SET lyrics_offset = ?, updated_at = ? WHERE id = ? AND band_id = ?", lyricsOffset,
       now,
       existing.id,
-      band.id
-    );
-    const updated = db.prepare("SELECT * FROM songs WHERE id = ?").get(existing.id);
+      band.id);
+    const updated = await db.get("SELECT * FROM songs WHERE id = ?", existing.id);
     return sendJson(res, 200, { song: serializeSong(updated) });
   }
 
   if ((params = matchRoute("/api/bands/:bandId/songs/:songId", pathname)) && method === "DELETE") {
-    const { user } = requireAuth(db, req);
+    const { user } = await requireAuth(db, req);
     // OD-01: Reserve song deletion for administrators
-    const { band } = requireBandAdmin(db, user.id, params.bandId);
-    const existing = db
-      .prepare("SELECT id FROM songs WHERE id = ? AND band_id = ?")
-      .get(params.songId, band.id);
+    const { band } = await requireBandAdmin(db, user.id, params.bandId);
+    const existing = await db.get("SELECT id FROM songs WHERE id = ? AND band_id = ?", params.songId, band.id);
     if (!existing) throw new HttpError(404, "Song not found.");
-    db.prepare("DELETE FROM songs WHERE id = ? AND band_id = ?").run(existing.id, band.id);
+    await db.run("DELETE FROM songs WHERE id = ? AND band_id = ?", existing.id, band.id);
     return sendJson(res, 200, { ok: true });
   }
 
   // --- REHEARSALS ---
   if ((params = matchRoute("/api/bands/:bandId/rehearsals", pathname)) && method === "POST") {
-    const { user } = requireAuth(db, req);
-    const { band } = requireBandAdmin(db, user.id, params.bandId);
+    const { user } = await requireAuth(db, req);
+    const { band } = await requireBandAdmin(db, user.id, params.bandId);
     const body = await readJsonBody(req);
 
     const title = cleanString(body.title, 120);
@@ -2075,31 +1958,29 @@ async function handleApi(db, req, res, method, pathname, query) {
     const now = new Date().toISOString();
     const songIds = Array.isArray(body.songIds) ? body.songIds.slice(0, 50) : [];
 
-    db.exec("BEGIN IMMEDIATE");
-    try {
-      db.prepare(
+    await db.tx(async (tx) => {
+      await tx.run(
         `
         INSERT INTO rehearsals (id, band_id, title, starts_at, ends_at, location, notes, status, created_by, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, 'scheduled', ?, ?, ?)
-      `
-      ).run(id, band.id, title, startsAt, endsAt, location, notes, user.id, now, now);
+      `,
+        id, band.id, title, startsAt, endsAt, location, notes, user.id, now, now
+      );
 
-      const checkSong = db.prepare("SELECT id FROM songs WHERE id = ? AND band_id = ?");
-      const linkSong = db.prepare("INSERT OR IGNORE INTO rehearsal_songs (rehearsal_id, song_id) VALUES (?, ?)");
       for (const sid of songIds) {
-        if (checkSong.get(String(sid), band.id)) {
-          linkSong.run(id, String(sid));
+        if (await tx.get("SELECT id FROM songs WHERE id = ? AND band_id = ?", String(sid), band.id)) {
+          await tx.run(
+            "INSERT INTO rehearsal_songs (rehearsal_id, song_id) VALUES (?, ?) ON CONFLICT (rehearsal_id, song_id) DO NOTHING",
+            id,
+            String(sid)
+          );
         }
       }
-      db.prepare("UPDATE bands SET updated_at = ? WHERE id = ?").run(now, band.id);
-      db.exec("COMMIT");
-    } catch (e) {
-      db.exec("ROLLBACK");
-      throw e;
-    }
+      await tx.run("UPDATE bands SET updated_at = ? WHERE id = ?", now, band.id);
+    });
 
-    const row = db.prepare("SELECT * FROM rehearsals WHERE id = ?").get(id);
-    postSystemMessage(
+    const row = await db.get("SELECT * FROM rehearsals WHERE id = ?", id);
+    await postSystemMessage(
       db,
       band.id,
       user.id,
@@ -2107,18 +1988,16 @@ async function handleApi(db, req, res, method, pathname, query) {
       `New rehearsal in ${band.name}`,
       `/bands/${band.id}?tab=rehearsals`
     );
-    return sendJson(res, 201, { rehearsal: buildRehearsalPayload(db, row, user.id) });
+    return sendJson(res, 201, { rehearsal: await buildRehearsalPayload(db, row, user.id) });
   }
 
   if (
     (params = matchRoute("/api/bands/:bandId/rehearsals/:rehearsalId", pathname)) &&
     method === "PUT"
   ) {
-    const { user } = requireAuth(db, req);
-    const { band } = requireBandAdmin(db, user.id, params.bandId);
-    const existing = db
-      .prepare("SELECT * FROM rehearsals WHERE id = ? AND band_id = ?")
-      .get(params.rehearsalId, band.id);
+    const { user } = await requireAuth(db, req);
+    const { band } = await requireBandAdmin(db, user.id, params.bandId);
+    const existing = await db.get("SELECT * FROM rehearsals WHERE id = ? AND band_id = ?", params.rehearsalId, band.id);
     if (!existing) throw new HttpError(404, "Rehearsal not found.");
 
     const body = await readJsonBody(req);
@@ -2142,34 +2021,32 @@ async function handleApi(db, req, res, method, pathname, query) {
     const now = new Date().toISOString();
     const songIds = Array.isArray(body.songIds) ? body.songIds.slice(0, 50) : null;
 
-    db.exec("BEGIN IMMEDIATE");
-    try {
-      db.prepare(
+    await db.tx(async (tx) => {
+      await tx.run(
         `
         UPDATE rehearsals
         SET title = ?, starts_at = ?, ends_at = ?, location = ?, notes = ?, updated_at = ?
         WHERE id = ? AND band_id = ?
-      `
-      ).run(title, startsAt, endsAt, location, notes, now, existing.id, band.id);
+      `,
+        title, startsAt, endsAt, location, notes, now, existing.id, band.id
+      );
 
       if (songIds !== null) {
-        db.prepare("DELETE FROM rehearsal_songs WHERE rehearsal_id = ?").run(existing.id);
-        const checkSong = db.prepare("SELECT id FROM songs WHERE id = ? AND band_id = ?");
-        const linkSong = db.prepare("INSERT OR IGNORE INTO rehearsal_songs (rehearsal_id, song_id) VALUES (?, ?)");
+        await tx.run("DELETE FROM rehearsal_songs WHERE rehearsal_id = ?", existing.id);
         for (const sid of songIds) {
-          if (checkSong.get(String(sid), band.id)) {
-            linkSong.run(existing.id, String(sid));
+          if (await tx.get("SELECT id FROM songs WHERE id = ? AND band_id = ?", String(sid), band.id)) {
+            await tx.run(
+              "INSERT INTO rehearsal_songs (rehearsal_id, song_id) VALUES (?, ?) ON CONFLICT (rehearsal_id, song_id) DO NOTHING",
+              existing.id,
+              String(sid)
+            );
           }
         }
       }
-      db.exec("COMMIT");
-    } catch (e) {
-      db.exec("ROLLBACK");
-      throw e;
-    }
+    });
 
-    const row = db.prepare("SELECT * FROM rehearsals WHERE id = ?").get(existing.id);
-    postSystemMessage(
+    const row = await db.get("SELECT * FROM rehearsals WHERE id = ?", existing.id);
+    await postSystemMessage(
       db,
       band.id,
       user.id,
@@ -2177,26 +2054,22 @@ async function handleApi(db, req, res, method, pathname, query) {
       `Rehearsal cancelled in ${band.name}`,
       `/bands/${band.id}?tab=rehearsals`
     );
-    return sendJson(res, 200, { rehearsal: buildRehearsalPayload(db, row, user.id) });
+    return sendJson(res, 200, { rehearsal: await buildRehearsalPayload(db, row, user.id) });
   }
 
   if (
     (params = matchRoute("/api/bands/:bandId/rehearsals/:rehearsalId/cancel", pathname)) &&
     method === "POST"
   ) {
-    const { user } = requireAuth(db, req);
-    const { band } = requireBandAdmin(db, user.id, params.bandId);
-    const existing = db
-      .prepare("SELECT * FROM rehearsals WHERE id = ? AND band_id = ?")
-      .get(params.rehearsalId, band.id);
+    const { user } = await requireAuth(db, req);
+    const { band } = await requireBandAdmin(db, user.id, params.bandId);
+    const existing = await db.get("SELECT * FROM rehearsals WHERE id = ? AND band_id = ?", params.rehearsalId, band.id);
     if (!existing) throw new HttpError(404, "Rehearsal not found.");
     const now = new Date().toISOString();
-    db.prepare("UPDATE rehearsals SET status = 'cancelled', updated_at = ? WHERE id = ?").run(
-      now,
-      existing.id
-    );
-    const row = db.prepare("SELECT * FROM rehearsals WHERE id = ?").get(existing.id);
-    postSystemMessage(
+    await db.run("UPDATE rehearsals SET status = 'cancelled', updated_at = ? WHERE id = ?", now,
+      existing.id);
+    const row = await db.get("SELECT * FROM rehearsals WHERE id = ?", existing.id);
+    await postSystemMessage(
       db,
       band.id,
       user.id,
@@ -2204,7 +2077,7 @@ async function handleApi(db, req, res, method, pathname, query) {
       `Rehearsal cancelled in ${band.name}`,
       `/bands/${band.id}?tab=rehearsals`
     );
-    return sendJson(res, 200, { rehearsal: buildRehearsalPayload(db, row, user.id) });
+    return sendJson(res, 200, { rehearsal: await buildRehearsalPayload(db, row, user.id) });
   }
 
   // Link an existing song OR create a new song (e.g. from online search) and link to a rehearsal
@@ -2212,46 +2085,36 @@ async function handleApi(db, req, res, method, pathname, query) {
     (params = matchRoute("/api/bands/:bandId/rehearsals/:rehearsalId/songs", pathname)) &&
     method === "POST"
   ) {
-    const { user } = requireAuth(db, req);
-    const { band } = requireBandMember(db, user.id, params.bandId);
-    const rehearsal = db
-      .prepare("SELECT * FROM rehearsals WHERE id = ? AND band_id = ?")
-      .get(params.rehearsalId, band.id);
+    const { user } = await requireAuth(db, req);
+    const { band } = await requireBandMember(db, user.id, params.bandId);
+    const rehearsal = await db.get("SELECT * FROM rehearsals WHERE id = ? AND band_id = ?", params.rehearsalId, band.id);
     if (!rehearsal) throw new HttpError(404, "Rehearsal not found.");
 
     const body = await readJsonBody(req);
     let songRow = null;
 
     if (body.songId) {
-      songRow = db
-        .prepare("SELECT * FROM songs WHERE id = ? AND band_id = ?")
-        .get(cleanString(body.songId, 80), band.id);
+      songRow = await db.get("SELECT * FROM songs WHERE id = ? AND band_id = ?", cleanString(body.songId, 80), band.id);
       if (!songRow) throw new HttpError(404, "Song not found in this band library.");
-      db.prepare("INSERT OR IGNORE INTO rehearsal_songs (rehearsal_id, song_id) VALUES (?, ?)").run(
-        rehearsal.id,
-        songRow.id
-      );
+      await db.run("INSERT INTO rehearsal_songs (rehearsal_id, song_id) VALUES (?, ?) ON CONFLICT (rehearsal_id, song_id) DO NOTHING", rehearsal.id,
+        songRow.id);
     } else if (body.song && typeof body.song === "object") {
       const parsed = parseSongInput(body.song);
       // Avoid duplicate library song if exact title + artist already exists in this band
-      songRow = db
-        .prepare(
+      songRow = await db.get(
           "SELECT * FROM songs WHERE band_id = ? AND lower(title) = lower(?) AND lower(artist) = lower(?)"
-        )
-        .get(band.id, parsed.title, parsed.artist);
+        , band.id, parsed.title, parsed.artist);
       if (!songRow) {
-        songRow = insertSongRecord(db, band.id, user.id, parsed);
+        songRow = await insertSongRecord(db, band.id, user.id, parsed);
       }
-      db.prepare("INSERT OR IGNORE INTO rehearsal_songs (rehearsal_id, song_id) VALUES (?, ?)").run(
-        rehearsal.id,
-        songRow.id
-      );
+      await db.run("INSERT INTO rehearsal_songs (rehearsal_id, song_id) VALUES (?, ?) ON CONFLICT (rehearsal_id, song_id) DO NOTHING", rehearsal.id,
+        songRow.id);
     } else {
       throw new HttpError(400, "Provide a songId or song object to add to this rehearsal.");
     }
 
-    const updatedReh = db.prepare("SELECT * FROM rehearsals WHERE id = ?").get(rehearsal.id);
-    postSystemMessage(
+    const updatedReh = await db.get("SELECT * FROM rehearsals WHERE id = ?", rehearsal.id);
+    await postSystemMessage(
       db,
       band.id,
       user.id,
@@ -2261,7 +2124,7 @@ async function handleApi(db, req, res, method, pathname, query) {
     );
     return sendJson(res, 201, {
       song: serializeSong(songRow),
-      rehearsal: buildRehearsalPayload(db, updatedReh, user.id),
+      rehearsal: await buildRehearsalPayload(db, updatedReh, user.id),
     });
   }
 
@@ -2270,31 +2133,26 @@ async function handleApi(db, req, res, method, pathname, query) {
     (params = matchRoute("/api/bands/:bandId/rehearsals/:rehearsalId/songs/:songId", pathname)) &&
     method === "DELETE"
   ) {
-    const { user } = requireAuth(db, req);
-    const { band } = requireBandAdmin(db, user.id, params.bandId);
-    const rehearsal = db
-      .prepare("SELECT * FROM rehearsals WHERE id = ? AND band_id = ?")
-      .get(params.rehearsalId, band.id);
+    const { user } = await requireAuth(db, req);
+    const { band } = await requireBandAdmin(db, user.id, params.bandId);
+    const rehearsal = await db.get("SELECT * FROM rehearsals WHERE id = ? AND band_id = ?", params.rehearsalId, band.id);
     if (!rehearsal) throw new HttpError(404, "Rehearsal not found.");
-    db.prepare("DELETE FROM rehearsal_songs WHERE rehearsal_id = ? AND song_id = ?").run(
-      rehearsal.id,
-      params.songId
-    );
-    const updatedReh = db.prepare("SELECT * FROM rehearsals WHERE id = ?").get(rehearsal.id);
-    return sendJson(res, 200, { rehearsal: buildRehearsalPayload(db, updatedReh, user.id) });
+    await db.run("DELETE FROM rehearsal_songs WHERE rehearsal_id = ? AND song_id = ?", rehearsal.id,
+      params.songId);
+    const updatedReh = await db.get("SELECT * FROM rehearsals WHERE id = ?", rehearsal.id);
+    return sendJson(res, 200, { rehearsal: await buildRehearsalPayload(db, updatedReh, user.id) });
   }
 
   // --- BAND TEAM CHAT ---
   if ((params = matchRoute("/api/bands/:bandId/messages", pathname)) && method === "GET") {
-    const { user } = requireAuth(db, req);
-    const { band } = requireBandMember(db, user.id, params.bandId);
+    const { user } = await requireAuth(db, req);
+    const { band } = await requireBandMember(db, user.id, params.bandId);
     if (query.get("markRead") === "1") {
-      db.prepare(
+      await db.run(
         "UPDATE notifications SET read_at = ? WHERE user_id = ? AND band_id = ? AND read_at IS NULL AND kind IN ('message', 'band_update')"
-      ).run(new Date().toISOString(), user.id, band.id);
+      , new Date().toISOString(), user.id, band.id);
     }
-    const rows = db
-      .prepare(
+    const rows = await db.all(
         `
         SELECT m.*, u.display_name AS sender_name, bm.role AS sender_role
         FROM band_messages m
@@ -2304,14 +2162,13 @@ async function handleApi(db, req, res, method, pathname, query) {
         ORDER BY m.created_at ASC
         LIMIT 200
       `
-      )
-      .all(band.id);
+      , band.id);
     return sendJson(res, 200, { messages: rows.map(serializeBandMessage) });
   }
 
   if ((params = matchRoute("/api/bands/:bandId/messages", pathname)) && method === "POST") {
-    const { user } = requireAuth(db, req);
-    const { band } = requireBandMember(db, user.id, params.bandId);
+    const { user } = await requireAuth(db, req);
+    const { band } = await requireBandMember(db, user.id, params.bandId);
     const body = await readJsonBody(req);
     const text = cleanString(body.body, 2000);
     if (!text) {
@@ -2319,15 +2176,15 @@ async function handleApi(db, req, res, method, pathname, query) {
     }
     const id = generateId();
     const now = new Date().toISOString();
-    db.prepare(
+    await db.run(
       `
       INSERT INTO band_messages (id, band_id, sender_id, kind, body, created_at)
       VALUES (?, ?, ?, 'message', ?, ?)
     `
-    ).run(id, band.id, user.id, text, now);
+    , id, band.id, user.id, text, now);
 
     const preview = text.length > 110 ? `${text.slice(0, 107)}...` : text;
-    notifyBandMembers(
+    await notifyBandMembers(
       db,
       band.id,
       user.id,
@@ -2337,8 +2194,7 @@ async function handleApi(db, req, res, method, pathname, query) {
       `/bands/${band.id}?tab=chat`
     );
 
-    const row = db
-      .prepare(
+    const row = await db.get(
         `
         SELECT m.*, u.display_name AS sender_name, bm.role AS sender_role
         FROM band_messages m
@@ -2346,17 +2202,16 @@ async function handleApi(db, req, res, method, pathname, query) {
         LEFT JOIN band_memberships bm ON bm.band_id = m.band_id AND bm.user_id = m.sender_id
         WHERE m.id = ?
       `
-      )
-      .get(id);
+      , id);
     return sendJson(res, 201, { message: serializeBandMessage(row) });
   }
 
   if ((params = matchRoute("/api/bands/:bandId/messages/read", pathname)) && method === "POST") {
-    const { user } = requireAuth(db, req);
-    const { band } = requireBandMember(db, user.id, params.bandId);
-    db.prepare(
+    const { user } = await requireAuth(db, req);
+    const { band } = await requireBandMember(db, user.id, params.bandId);
+    await db.run(
       "UPDATE notifications SET read_at = ? WHERE user_id = ? AND band_id = ? AND read_at IS NULL AND kind IN ('message', 'band_update')"
-    ).run(new Date().toISOString(), user.id, band.id);
+    , new Date().toISOString(), user.id, band.id);
     return sendJson(res, 200, { ok: true });
   }
 
@@ -2365,11 +2220,9 @@ async function handleApi(db, req, res, method, pathname, query) {
     (params = matchRoute("/api/bands/:bandId/rehearsals/:rehearsalId/attendance", pathname)) &&
     method === "PUT"
   ) {
-    const { user } = requireAuth(db, req);
-    const { band } = requireBandMember(db, user.id, params.bandId);
-    const rehearsal = db
-      .prepare("SELECT * FROM rehearsals WHERE id = ? AND band_id = ?")
-      .get(params.rehearsalId, band.id);
+    const { user } = await requireAuth(db, req);
+    const { band } = await requireBandMember(db, user.id, params.bandId);
+    const rehearsal = await db.get("SELECT * FROM rehearsals WHERE id = ? AND band_id = ?", params.rehearsalId, band.id);
     if (!rehearsal) throw new HttpError(404, "Rehearsal not found.");
     if (rehearsal.status === "cancelled") {
       throw new HttpError(400, "Cannot update attendance for a cancelled rehearsal.");
@@ -2382,16 +2235,16 @@ async function handleApi(db, req, res, method, pathname, query) {
     }
 
     const now = new Date().toISOString();
-    db.prepare(
+    await db.run(
       `
       INSERT INTO attendance (id, rehearsal_id, user_id, response, updated_at)
       VALUES (?, ?, ?, ?, ?)
       ON CONFLICT(rehearsal_id, user_id)
       DO UPDATE SET response = excluded.response, updated_at = excluded.updated_at
     `
-    ).run(generateId(), rehearsal.id, user.id, response, now);
+    , generateId(), rehearsal.id, user.id, response, now);
 
-    return sendJson(res, 200, { rehearsal: buildRehearsalPayload(db, rehearsal, user.id) });
+    return sendJson(res, 200, { rehearsal: await buildRehearsalPayload(db, rehearsal, user.id) });
   }
 
   throw new HttpError(404, "API endpoint not found.");

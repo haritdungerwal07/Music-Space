@@ -64,5 +64,8 @@ export function buildSessionCookie(token, maxAgeSec = Math.floor(SESSION_TTL_MS 
 }
 
 export function clearSessionCookie() {
-  return `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`;
+  const isProd = process.env.NODE_ENV === "production";
+  const parts = [`${SESSION_COOKIE}=`, "Path=/", "HttpOnly", "SameSite=Lax", "Max-Age=0"];
+  if (isProd) parts.push("Secure");
+  return parts.join("; ");
 }

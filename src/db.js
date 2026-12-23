@@ -4,25 +4,65 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { generateId, hashPassword } from "./auth.js";
 import { safeJsonArray } from "./validate.js";
+import { createPostgresAdapter, createSqliteAdapter } from "./db-adapter.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_DB_PATH = path.join(__dirname, "..", "data", "musicspace.db");
+const PG_SCHEMA_PATH = path.join(__dirname, "..", "supabase", "schema.sql");
 
-export function openDatabase(dbPath = process.env.DATABASE_PATH || DEFAULT_DB_PATH) {
+function shouldUseSsl(connectionString) {
+  if (process.env.DATABASE_SSL === "false") return false;
+  if (process.env.DATABASE_SSL === "true") return { rejectUnauthorized: false };
+  try {
+    const u = new URL(connectionString);
+    if (["localhost", "127.0.0.1", "::1"].includes(u.hostname)) return false;
+  } catch {}
+  return { rejectUnauthorized: false };
+}
+
+export async function openDatabase(explicitPath = null) {
+  const databaseUrl = !explicitPath ? String(process.env.DATABASE_URL || "").trim() : "";
+
+  // Supabase / PostgreSQL mode when DATABASE_URL is configured
+  if (databaseUrl && /^postgres(ql)?:\/\//i.test(databaseUrl)) {
+    const pgMod = await import("pg");
+    const pg = pgMod.default || pgMod;
+    // Parse BIGINT (OID 20, e.g. COUNT(*)) as JS numbers to match SQLite behavior
+    pg.types.setTypeParser(20, (val) => (val === null ? null : Number(val)));
+
+    const pool = new pg.Pool({
+      connectionString: databaseUrl,
+      ssl: shouldUseSsl(databaseUrl),
+      max: Number(process.env.PG_POOL_MAX || 5),
+      idleTimeoutMillis: 30000,
+      connectionTimeoutMillis: 15000,
+    });
+    const db = createPostgresAdapter(pool);
+    await migratePostgres(db);
+    return db;
+  }
+
+  // Local SQLite fallback (used for local development & fast in-memory tests)
+  const dbPath = explicitPath || process.env.DATABASE_PATH || DEFAULT_DB_PATH;
   if (dbPath !== ":memory:") {
     fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   }
-  const db = new DatabaseSync(dbPath);
-  db.exec("PRAGMA foreign_keys = ON;");
+  const rawDb = new DatabaseSync(dbPath);
+  rawDb.exec("PRAGMA foreign_keys = ON;");
   if (dbPath !== ":memory:") {
-    db.exec("PRAGMA journal_mode = WAL;");
+    rawDb.exec("PRAGMA journal_mode = WAL;");
   }
-  db.exec("PRAGMA busy_timeout = 5000;");
-  migrate(db);
-  return db;
+  rawDb.exec("PRAGMA busy_timeout = 5000;");
+  migrateSqlite(rawDb);
+  return createSqliteAdapter(rawDb);
 }
 
-export function migrate(db) {
+export async function migratePostgres(db) {
+  const schemaSql = fs.readFileSync(PG_SCHEMA_PATH, "utf8");
+  await db.exec(schemaSql);
+}
+
+export function migrateSqlite(db) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS users (
       id TEXT PRIMARY KEY,
@@ -212,7 +252,7 @@ export function migrate(db) {
     CREATE INDEX IF NOT EXISTS idx_notifications_user_unread ON notifications(user_id, read_at, created_at);
   `);
 
-  // Safe incremental column migrations for existing SQLite databases
+  // Safe incremental column migrations for existing local SQLite databases
   const userCols = new Set(
     db.prepare("PRAGMA table_info(users)").all().map((c) => c.name)
   );
@@ -220,13 +260,13 @@ export function migrate(db) {
     db.exec("ALTER TABLE users ADD COLUMN is_discoverable INTEGER NOT NULL DEFAULT 1;");
   }
 
-  // Upgrade existing follows table: existing rows default to 'accepted' so no connection is lost
   const followCols = new Set(
     db.prepare("PRAGMA table_info(follows)").all().map((c) => c.name)
   );
   if (!followCols.has("status")) {
     db.exec("ALTER TABLE follows ADD COLUMN status TEXT NOT NULL DEFAULT 'accepted';");
   }
+
   const songCols = new Set(
     db.prepare("PRAGMA table_info(songs)").all().map((c) => c.name)
   );
@@ -327,8 +367,8 @@ export function serializeSong(row) {
   };
 }
 
-export function seedDemoData(db) {
-  const existing = db.prepare("SELECT id FROM users WHERE email = ?").get("demo@musicspace.local");
+export async function seedDemoData(db) {
+  const existing = await db.get("SELECT id FROM users WHERE LOWER(email) = LOWER(?)", "demo@musicspace.local");
   if (existing) return false;
 
   const now = new Date();
@@ -338,12 +378,13 @@ export function seedDemoData(db) {
   const arjunId = generateId();
   const zoeId = generateId();
 
-  const insertUser = db.prepare(`
+  const insertUserSql = `
     INSERT INTO users (id, email, password_hash, display_name, bio, instruments, genres, experience_level, location, interests, created_at, updated_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
+  `;
 
-  insertUser.run(
+  await db.run(
+    insertUserSql,
     mayaId,
     "demo@musicspace.local",
     hashPassword("musicspace123"),
@@ -357,7 +398,8 @@ export function seedDemoData(db) {
     iso(-240),
     iso(-24)
   );
-  insertUser.run(
+  await db.run(
+    insertUserSql,
     arjunId,
     "arjun@musicspace.local",
     hashPassword("musicspace123"),
@@ -371,7 +413,8 @@ export function seedDemoData(db) {
     iso(-220),
     iso(-48)
   );
-  insertUser.run(
+  await db.run(
+    insertUserSql,
     zoeId,
     "zoe@musicspace.local",
     hashPassword("musicspace123"),
@@ -387,10 +430,11 @@ export function seedDemoData(db) {
   );
 
   const bandId = generateId();
-  db.prepare(`
+  await db.run(
+    `
     INSERT INTO bands (id, slug, name, description, genres, created_by, status, created_at, updated_at)
     VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)
-  `).run(
+  `,
     bandId,
     "static-bloom",
     "Static Bloom",
@@ -401,104 +445,116 @@ export function seedDemoData(db) {
     iso(-12)
   );
 
-  const insertMember = db.prepare(`
+  const insertMemberSql = `
     INSERT INTO band_memberships (id, band_id, user_id, role, status, joined_at)
     VALUES (?, ?, ?, ?, 'active', ?)
-  `);
-  insertMember.run(generateId(), bandId, mayaId, "owner", iso(-180));
-  insertMember.run(generateId(), bandId, arjunId, "member", iso(-160));
-  insertMember.run(generateId(), bandId, zoeId, "member", iso(-150));
+  `;
+  await db.run(insertMemberSql, generateId(), bandId, mayaId, "owner", iso(-180));
+  await db.run(insertMemberSql, generateId(), bandId, arjunId, "member", iso(-160));
+  await db.run(insertMemberSql, generateId(), bandId, zoeId, "member", iso(-150));
 
-  // Sample invite code
-  db.prepare(`
+  await db.run(
+    `
     INSERT INTO invitations (id, band_id, code, created_by, expires_at, revoked_at, max_uses, used_count, created_at)
     VALUES (?, ?, ?, ?, ?, NULL, NULL, 0, ?)
-  `).run(generateId(), bandId, "STATIC-BLOOM-DEMO", mayaId, iso(24 * 14), iso(-24));
+  `,
+    generateId(),
+    bandId,
+    "STATIC-BLOOM-DEMO",
+    mayaId,
+    iso(24 * 14),
+    iso(-24)
+  );
 
-  // Songs
-  const insertSong = db.prepare(`
+  const insertSongSql = `
     INSERT INTO songs (id, band_id, title, artist, song_key, bpm, genre, difficulty, notes, reference_url, created_by, created_at, updated_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
+  `;
   const s1 = generateId();
   const s2 = generateId();
   const s3 = generateId();
   const s4 = generateId();
 
-  insertSong.run(
+  await db.run(
+    insertSongSql,
     s1, bandId, "Midnight Drive", "Static Bloom", "Am", 118, "Indie Rock", "Medium",
     "Tighten the bridge cut-off before chorus 3. Count 2 bars of hi-hat.",
     "https://example.com/midnight-drive-demo", mayaId, iso(-120), iso(-12)
   );
-  insertSong.run(
+  await db.run(
+    insertSongSql,
     s2, bandId, "Echoes in Concrete", "Static Bloom", "F#m", 96, "Post-Punk", "Hard",
     "Bass enters on bar 5 with chorus pedal. Keep reverb tail short.",
     "", zoeId, iso(-100), iso(-30)
   );
-  insertSong.run(
+  await db.run(
+    insertSongSql,
     s3, bandId, "Glass Horizon", "Cover — Interpol-inspired", "Dm", 132, "Post-Punk", "Medium",
     "Double-time outro; watch Arjun's snare fill cue.",
     "", arjunId, iso(-80), iso(-20)
   );
-  insertSong.run(
+  await db.run(
+    insertSongSql,
     s4, bandId, "Paper Lanterns", "Static Bloom", "Em", 104, "Alt Rock", "Easy",
     "Acoustic intro option for small venue sets.",
     "", mayaId, iso(-40), iso(-10)
   );
 
-  // Rehearsals
-  const insertReh = db.prepare(`
+  const insertRehSql = `
     INSERT INTO rehearsals (id, band_id, title, starts_at, ends_at, location, notes, status, created_by, created_at, updated_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
+  `;
   const r1 = generateId();
   const r2 = generateId();
   const r3 = generateId();
 
-  insertReh.run(
+  await db.run(
+    insertRehSql,
     r1, bandId, "Full Band Run-Through", iso(50), iso(52.5), "Studio B — Indiranagar",
     "Bring spare 9V batteries and printed lyric sheets for Paper Lanterns.",
     "scheduled", mayaId, iso(-60), iso(-6)
   );
-  insertReh.run(
+  await db.run(
+    insertRehSql,
     r2, bandId, "Rhythm Section Lock-In", iso(170), iso(172), "Arjun's Garage",
     "Focus strictly on tempo consistency at 118 and 132 BPM.",
     "scheduled", mayaId, iso(-40), iso(-4)
   );
-  insertReh.run(
+  await db.run(
+    insertRehSql,
     r3, bandId, "Songwriting Jam", iso(-120), iso(-118), "Studio B — Indiranagar",
     "Completed — drafted structure for Paper Lanterns.",
     "scheduled", mayaId, iso(-180), iso(-118)
   );
 
-  const linkSong = db.prepare("INSERT INTO rehearsal_songs (rehearsal_id, song_id) VALUES (?, ?)");
-  linkSong.run(r1, s1);
-  linkSong.run(r1, s2);
-  linkSong.run(r1, s4);
-  linkSong.run(r2, s1);
-  linkSong.run(r2, s3);
+  const linkSongSql =
+    "INSERT INTO rehearsal_songs (rehearsal_id, song_id) VALUES (?, ?) ON CONFLICT (rehearsal_id, song_id) DO NOTHING";
+  await db.run(linkSongSql, r1, s1);
+  await db.run(linkSongSql, r1, s2);
+  await db.run(linkSongSql, r1, s4);
+  await db.run(linkSongSql, r2, s1);
+  await db.run(linkSongSql, r2, s3);
 
-  const insertAtt = db.prepare(`
+  const insertAttSql = `
     INSERT INTO attendance (id, rehearsal_id, user_id, response, updated_at)
     VALUES (?, ?, ?, ?, ?)
-  `);
-  insertAtt.run(generateId(), r1, mayaId, "attending", iso(-6));
-  insertAtt.run(generateId(), r1, arjunId, "attending", iso(-5));
-  insertAtt.run(generateId(), r2, mayaId, "attending", iso(-4));
-  insertAtt.run(generateId(), r2, zoeId, "unavailable", iso(-3));
-  insertAtt.run(generateId(), r3, mayaId, "attending", iso(-125));
-  insertAtt.run(generateId(), r3, arjunId, "attending", iso(-124));
-  insertAtt.run(generateId(), r3, zoeId, "attending", iso(-123));
+  `;
+  await db.run(insertAttSql, generateId(), r1, mayaId, "attending", iso(-6));
+  await db.run(insertAttSql, generateId(), r1, arjunId, "attending", iso(-5));
+  await db.run(insertAttSql, generateId(), r2, mayaId, "attending", iso(-4));
+  await db.run(insertAttSql, generateId(), r2, zoeId, "unavailable", iso(-3));
+  await db.run(insertAttSql, generateId(), r3, mayaId, "attending", iso(-125));
+  await db.run(insertAttSql, generateId(), r3, arjunId, "attending", iso(-124));
+  await db.run(insertAttSql, generateId(), r3, zoeId, "attending", iso(-123));
 
-  seedCommunityData(db);
+  await seedCommunityData(db);
   return true;
 }
 
-export function seedCommunityData(db) {
+export async function seedCommunityData(db) {
   const now = new Date();
   const iso = (offsetHours = 0) => new Date(now.getTime() + offsetHours * 3600 * 1000).toISOString();
 
-  // Seed extra discoverable musicians for collaboration suggestions (idempotent)
   const extraMusicians = [
     {
       email: "kabir@musicspace.local",
@@ -542,15 +598,16 @@ export function seedCommunityData(db) {
     },
   ];
 
-  const insertUser = db.prepare(`
+  const insertUserSql = `
     INSERT INTO users (id, email, password_hash, display_name, bio, instruments, genres, experience_level, location, interests, is_discoverable, created_at, updated_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
-  `);
+  `;
   const demoPw = hashPassword("musicspace123");
   let seededAny = false;
   for (const m of extraMusicians) {
-    if (!db.prepare("SELECT id FROM users WHERE email = ?").get(m.email)) {
-      insertUser.run(
+    if (!(await db.get("SELECT id FROM users WHERE LOWER(email) = LOWER(?)", m.email))) {
+      await db.run(
+        insertUserSql,
         generateId(),
         m.email,
         demoPw,
@@ -568,26 +625,26 @@ export function seedCommunityData(db) {
     }
   }
 
-  // Seed initial team chat messages inside Static Bloom if empty
-  const band = db.prepare("SELECT id FROM bands WHERE slug = 'static-bloom'").get();
+  const band = await db.get("SELECT id FROM bands WHERE slug = 'static-bloom'");
   if (band) {
-    const msgCount = db.prepare("SELECT COUNT(*) AS c FROM band_messages WHERE band_id = ?").get(band.id).c;
+    const msgCount = (await db.get("SELECT COUNT(*) AS c FROM band_messages WHERE band_id = ?", band.id)).c;
     if (msgCount === 0) {
-      const arjun = db.prepare("SELECT id FROM users WHERE email = 'arjun@musicspace.local'").get();
-      const zoe = db.prepare("SELECT id FROM users WHERE email = 'zoe@musicspace.local'").get();
-      const maya = db.prepare("SELECT id FROM users WHERE email = 'demo@musicspace.local'").get();
-      const insMsg = db.prepare(`
+      const arjun = await db.get("SELECT id FROM users WHERE LOWER(email) = LOWER('arjun@musicspace.local')");
+      const zoe = await db.get("SELECT id FROM users WHERE LOWER(email) = LOWER('zoe@musicspace.local')");
+      const maya = await db.get("SELECT id FROM users WHERE LOWER(email) = LOWER('demo@musicspace.local')");
+      const insMsgSql = `
         INSERT INTO band_messages (id, band_id, sender_id, kind, body, created_at)
         VALUES (?, ?, ?, ?, ?, ?)
-      `);
-      insMsg.run(generateId(), band.id, null, "system", "Welcome to Static Bloom team chat! Song and rehearsal updates appear here automatically.", iso(-12));
-      if (arjun) insMsg.run(generateId(), band.id, arjun.id, "message", "Checked the click track for Midnight Drive — 118 BPM feels locked in.", iso(-4));
-      if (zoe) insMsg.run(generateId(), band.id, zoe.id, "message", "I'll bring the chorus pedal Thursday. Let's run Paper Lanterns too!", iso(-2));
+      `;
+      await db.run(insMsgSql, generateId(), band.id, null, "system", "Welcome to Static Bloom team chat! Song and rehearsal updates appear here automatically.", iso(-12));
+      if (arjun) await db.run(insMsgSql, generateId(), band.id, arjun.id, "message", "Checked the click track for Midnight Drive — 118 BPM feels locked in.", iso(-4));
+      if (zoe) await db.run(insMsgSql, generateId(), band.id, zoe.id, "message", "I'll bring the chorus pedal Thursday. Let's run Paper Lanterns too!", iso(-2));
       if (maya && zoe) {
-        db.prepare(`
+        await db.run(
+          `
           INSERT INTO notifications (id, user_id, actor_id, band_id, kind, title, body, link, read_at, created_at)
           VALUES (?, ?, ?, ?, 'message', ?, ?, ?, NULL, ?)
-        `).run(
+        `,
           generateId(),
           maya.id,
           zoe.id,
@@ -602,27 +659,28 @@ export function seedCommunityData(db) {
     }
   }
 
-  // Seed one incoming follow request (Dev -> Maya) and a starter DM from a connected musician
-  const maya = db.prepare("SELECT id FROM users WHERE email = 'demo@musicspace.local'").get();
-  const dev = db.prepare("SELECT id FROM users WHERE email = 'dev@musicspace.local'").get();
+  const maya = await db.get("SELECT id FROM users WHERE LOWER(email) = LOWER('demo@musicspace.local')");
+  const dev = await db.get("SELECT id FROM users WHERE LOWER(email) = LOWER('dev@musicspace.local')");
   if (maya && dev) {
-    const rel = db
-      .prepare(
-        "SELECT 1 FROM follows WHERE (follower_id = ? AND following_id = ?) OR (follower_id = ? AND following_id = ?)"
-      )
-      .get(dev.id, maya.id, maya.id, dev.id);
+    const rel = await db.get(
+      "SELECT 1 FROM follows WHERE (follower_id = ? AND following_id = ?) OR (follower_id = ? AND following_id = ?)",
+      dev.id,
+      maya.id,
+      maya.id,
+      dev.id
+    );
     if (!rel) {
-      db.prepare("INSERT INTO follows (follower_id, following_id, status, created_at) VALUES (?, ?, 'pending', ?)").run(
+      await db.run(
+        "INSERT INTO follows (follower_id, following_id, status, created_at) VALUES (?, ?, 'pending', ?)",
         dev.id,
         maya.id,
         iso(-1)
       );
-      db.prepare(
+      await db.run(
         `
         INSERT INTO notifications (id, user_id, actor_id, band_id, kind, title, body, link, read_at, created_at)
         VALUES (?, ?, ?, NULL, 'follow_request', ?, ?, ?, NULL, ?)
-      `
-      ).run(
+      `,
         generateId(),
         maya.id,
         dev.id,
@@ -635,37 +693,41 @@ export function seedCommunityData(db) {
     }
   }
 
-  const kabir = db.prepare("SELECT id FROM users WHERE email = 'kabir@musicspace.local'").get();
+  const kabir = await db.get("SELECT id FROM users WHERE LOWER(email) = LOWER('kabir@musicspace.local')");
   if (maya && kabir) {
-    const connected = db
-      .prepare(
-        "SELECT 1 FROM follows WHERE status = 'accepted' AND ((follower_id = ? AND following_id = ?) OR (follower_id = ? AND following_id = ?))"
+    const connected = await db.get(
+      "SELECT 1 FROM follows WHERE status = 'accepted' AND ((follower_id = ? AND following_id = ?) OR (follower_id = ? AND following_id = ?))",
+      maya.id,
+      kabir.id,
+      kabir.id,
+      maya.id
+    );
+    const dmCount = (
+      await db.get(
+        "SELECT COUNT(*) AS c FROM direct_messages WHERE (sender_id = ? AND recipient_id = ?) OR (sender_id = ? AND recipient_id = ?)",
+        maya.id,
+        kabir.id,
+        kabir.id,
+        maya.id
       )
-      .get(maya.id, kabir.id, kabir.id, maya.id);
-    const dmCount = db
-      .prepare(
-        "SELECT COUNT(*) AS c FROM direct_messages WHERE (sender_id = ? AND recipient_id = ?) OR (sender_id = ? AND recipient_id = ?)"
-      )
-      .get(maya.id, kabir.id, kabir.id, maya.id).c;
+    ).c;
     if (connected && dmCount === 0) {
-      db.prepare(
+      await db.run(
         `
         INSERT INTO direct_messages (id, sender_id, recipient_id, topic, body, read_at, created_at)
         VALUES (?, ?, ?, 'gig', ?, NULL, ?)
-      `
-      ).run(
+      `,
         generateId(),
         kabir.id,
         maya.id,
         "Hey Maya! Free for a Friday night indie rock gig warm-up practice on keys & synth?",
         iso(-0.5)
       );
-      db.prepare(
+      await db.run(
         `
         INSERT INTO notifications (id, user_id, actor_id, band_id, kind, title, body, link, read_at, created_at)
         VALUES (?, ?, ?, NULL, 'direct_message', ?, ?, ?, NULL, ?)
-      `
-      ).run(
+      `,
         generateId(),
         maya.id,
         kabir.id,
