@@ -33,9 +33,11 @@ export async function openDatabase(explicitPath = null) {
     const pool = new pg.Pool({
       connectionString: databaseUrl,
       ssl: shouldUseSsl(databaseUrl),
-      max: Number(process.env.PG_POOL_MAX || 5),
-      idleTimeoutMillis: 30000,
+      max: Number(process.env.PG_POOL_MAX || 10),
+      idleTimeoutMillis: 60000,
       connectionTimeoutMillis: 15000,
+      keepAlive: true,
+      keepAliveInitialDelayMillis: 10000,
     });
     const db = createPostgresAdapter(pool);
     await migratePostgres(db);

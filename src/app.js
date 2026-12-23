@@ -147,13 +147,17 @@ async function requireAuth(db, req) {
 }
 
 async function requireBandMember(db, userId, bandId) {
-  const band = await db.get("SELECT * FROM bands WHERE id = ?", bandId);
+  const [band, membership] = await Promise.all([
+    db.get("SELECT * FROM bands WHERE id = ?", bandId),
+    db.get(
+      "SELECT * FROM band_memberships WHERE band_id = ? AND user_id = ? AND status = 'active'",
+      bandId,
+      userId
+    ),
+  ]);
   if (!band) {
     throw new HttpError(404, "Band not found.");
   }
-  const membership = await db.get(
-      "SELECT * FROM band_memberships WHERE band_id = ? AND user_id = ? AND status = 'active'"
-    , bandId, userId);
   if (!membership) {
     throw new HttpError(403, "You do not have access to this band workspace.");
   }
@@ -217,22 +221,16 @@ async function getBandUnreadChatMap(db, userId) {
 }
 
 async function getConnectionState(db, meId, otherId) {
-  const accepted = await db.get(
-      `
-      SELECT 1 FROM follows
-      WHERE status = 'accepted'
-        AND ((follower_id = ? AND following_id = ?) OR (follower_id = ? AND following_id = ?))
-      LIMIT 1
+  const rows = await db.all(
     `
-    , meId, otherId, otherId, meId);
-  if (accepted) return "connected";
-
-  const outgoing = await db.get("SELECT 1 FROM follows WHERE follower_id = ? AND following_id = ? AND status = 'pending'", meId, otherId);
-  if (outgoing) return "requested";
-
-  const incoming = await db.get("SELECT 1 FROM follows WHERE follower_id = ? AND following_id = ? AND status = 'pending'", otherId, meId);
-  if (incoming) return "incoming";
-
+      SELECT follower_id, following_id, status FROM follows
+      WHERE (follower_id = ? AND following_id = ?) OR (follower_id = ? AND following_id = ?)
+    `,
+    meId, otherId, otherId, meId
+  );
+  if (rows.some((r) => r.status === "accepted")) return "connected";
+  if (rows.some((r) => r.follower_id === meId && r.status === "pending")) return "requested";
+  if (rows.some((r) => r.follower_id === otherId && r.status === "pending")) return "incoming";
   return "none";
 }
 
@@ -241,9 +239,11 @@ async function areConnected(db, userA, userB) {
 }
 
 async function getDmSummaryCounts(db, userId) {
-  const dmUnread = (await db.get("SELECT COUNT(*) AS c FROM direct_messages WHERE recipient_id = ? AND read_at IS NULL", userId)).c;
-  const pendingRequests = (await db.get("SELECT COUNT(*) AS c FROM follows WHERE following_id = ? AND status = 'pending'", userId)).c;
-  return { dmUnread, pendingRequests };
+  const [dmRow, reqRow] = await Promise.all([
+    db.get("SELECT COUNT(*) AS c FROM direct_messages WHERE recipient_id = ? AND read_at IS NULL", userId),
+    db.get("SELECT COUNT(*) AS c FROM follows WHERE following_id = ? AND status = 'pending'", userId),
+  ]);
+  return { dmUnread: dmRow.c, pendingRequests: reqRow.c };
 }
 
 function topicDisplayLabel(topic) {
@@ -982,20 +982,32 @@ async function handleApi(db, req, res, method, pathname, query) {
     const instFilter = cleanString(query.get("instrument"), 50).toLowerCase();
     const genreFilter = cleanString(query.get("genre"), 50).toLowerCase();
 
-    const meSongGenres = await getUserSongGenres(db, user.id);
-    const followerCounts = new Map(
-      (await db.all("SELECT following_id, COUNT(*) AS c FROM follows WHERE status = 'accepted' GROUP BY following_id")).map((r) => [r.following_id, r.c])
-    );
-    const followingCounts = new Map(
-      (await db.all("SELECT follower_id, COUNT(*) AS c FROM follows WHERE status = 'accepted' GROUP BY follower_id")).map((r) => [r.follower_id, r.c])
-    );
+    const [meSongGenres, followerRows, followingRows, rows, myFollowRows] = await Promise.all([
+      getUserSongGenres(db, user.id),
+      db.all("SELECT following_id, COUNT(*) AS c FROM follows WHERE status = 'accepted' GROUP BY following_id"),
+      db.all("SELECT follower_id, COUNT(*) AS c FROM follows WHERE status = 'accepted' GROUP BY follower_id"),
+      db.all("SELECT * FROM users WHERE id != ? AND is_discoverable = 1 ORDER BY display_name ASC", user.id),
+      db.all("SELECT follower_id, following_id, status FROM follows WHERE follower_id = ? OR following_id = ?", user.id, user.id),
+    ]);
 
-    const rows = await db.all("SELECT * FROM users WHERE id != ? AND is_discoverable = 1 ORDER BY display_name ASC", user.id);
+    const followerCounts = new Map(followerRows.map((r) => [r.following_id, r.c]));
+    const followingCounts = new Map(followingRows.map((r) => [r.follower_id, r.c]));
 
-    let musicians = await Promise.all(rows.map(async (row) => {
+    const connStateMap = new Map();
+    for (const f of myFollowRows) {
+      const otherId = f.follower_id === user.id ? f.following_id : f.follower_id;
+      const prev = connStateMap.get(otherId);
+      if (f.status === "accepted") {
+        connStateMap.set(otherId, "connected");
+      } else if (prev !== "connected") {
+        connStateMap.set(otherId, f.follower_id === user.id ? "requested" : "incoming");
+      }
+    }
+
+    let musicians = rows.map((row) => {
       const m = serializePublicMusician(row);
       const { score, reasons } = computeMatchScore(user, meSongGenres, row);
-      const connectionState = await getConnectionState(db, user.id, row.id);
+      const connectionState = connStateMap.get(row.id) || "none";
       return {
         ...m,
         followerCount: followerCounts.get(row.id) || 0,
@@ -1005,7 +1017,7 @@ async function handleApi(db, req, res, method, pathname, query) {
         matchScore: score,
         matchReasons: reasons,
       };
-    }));
+    });
 
     if (q) {
       musicians = musicians.filter(
@@ -1245,43 +1257,60 @@ async function handleApi(db, req, res, method, pathname, query) {
   // --- DIRECT MESSAGES (Connected musicians only) ---
   if (method === "GET" && pathname === "/api/messages/conversations") {
     const { user } = await requireAuth(db, req);
-    const peerRows = await db.all(
+    const [peerRows, recentDms, unreadRows, dmSummary] = await Promise.all([
+      db.all(
         `
         SELECT DISTINCT u.*
         FROM follows f
         JOIN users u ON u.id = CASE WHEN f.follower_id = ? THEN f.following_id ELSE f.follower_id END
         WHERE f.status = 'accepted' AND (f.follower_id = ? OR f.following_id = ?)
         ORDER BY u.display_name ASC
-      `
-      , user.id, user.id, user.id);
+      `,
+        user.id, user.id, user.id
+      ),
+      db.all(
+        `
+        SELECT * FROM direct_messages
+        WHERE sender_id = ? OR recipient_id = ?
+        ORDER BY created_at DESC
+      `,
+        user.id, user.id
+      ),
+      db.all(
+        `
+        SELECT sender_id, COUNT(*) AS c
+        FROM direct_messages
+        WHERE recipient_id = ? AND read_at IS NULL
+        GROUP BY sender_id
+      `,
+        user.id
+      ),
+      getDmSummaryCounts(db, user.id),
+    ]);
 
-    const conversations = (await Promise.all(peerRows
-      .map(async (peer) => {
-        const last = await db.get(
-            `
-            SELECT * FROM direct_messages
-            WHERE (sender_id = ? AND recipient_id = ?) OR (sender_id = ? AND recipient_id = ?)
-            ORDER BY created_at DESC
-            LIMIT 1
-          `
-          , user.id, peer.id, peer.id, user.id);
-        const unreadCount = (await db.get(
-            "SELECT COUNT(*) AS c FROM direct_messages WHERE sender_id = ? AND recipient_id = ? AND read_at IS NULL"
-          , peer.id, user.id)).c;
+    const lastByPeer = new Map();
+    for (const msg of recentDms) {
+      const otherId = msg.sender_id === user.id ? msg.recipient_id : msg.sender_id;
+      if (!lastByPeer.has(otherId)) lastByPeer.set(otherId, msg);
+    }
+    const unreadBySender = new Map(unreadRows.map((r) => [r.sender_id, r.c]));
+
+    const conversations = peerRows
+      .map((peer) => {
+        const last = lastByPeer.get(peer.id) || null;
         return {
           peer: serializePublicMusician(peer),
           lastMessage: last ? serializeDirectMessage(last) : null,
-          unreadCount,
+          unreadCount: unreadBySender.get(peer.id) || 0,
         };
-      })))
+      })
       .sort((a, b) => {
         const ta = a.lastMessage ? new Date(a.lastMessage.createdAt).getTime() : 0;
         const tb = b.lastMessage ? new Date(b.lastMessage.createdAt).getTime() : 0;
         return tb - ta || a.peer.displayName.localeCompare(b.peer.displayName);
       });
 
-    const { dmUnread, pendingRequests } = await getDmSummaryCounts(db, user.id);
-    return sendJson(res, 200, { conversations, dmUnread, pendingRequests });
+    return sendJson(res, 200, { conversations, dmUnread: dmSummary.dmUnread, pendingRequests: dmSummary.pendingRequests });
   }
 
   if ((params = matchRoute("/api/direct-messages/:userId", pathname)) && method === "GET") {
@@ -1364,7 +1393,8 @@ async function handleApi(db, req, res, method, pathname, query) {
   // --- NOTIFICATIONS ---
   if (method === "GET" && pathname === "/api/notifications") {
     const { user } = await requireAuth(db, req);
-    const items = (await db.all(
+    const [rawItems, unreadRow, bandUnread, dmSummary] = await Promise.all([
+      db.all(
         `
         SELECT n.*, u.display_name AS actor_name, b.name AS band_name
         FROM notifications n
@@ -1373,30 +1403,32 @@ async function handleApi(db, req, res, method, pathname, query) {
         WHERE n.user_id = ?
         ORDER BY n.created_at DESC
         LIMIT 40
-      `
-      , user.id))
-      .map((n) => ({
-        id: n.id,
-        kind: n.kind,
-        bandId: n.band_id,
-        bandName: n.band_name || null,
-        actorId: n.actor_id,
-        actorName: n.actor_name || null,
-        title: n.title,
-        body: n.body,
-        link: n.link,
-        readAt: n.read_at,
-        createdAt: n.created_at,
-      }));
-    const unreadCount = (await db.get("SELECT COUNT(*) AS c FROM notifications WHERE user_id = ? AND read_at IS NULL", user.id)).c;
-    const bandUnread = await getBandUnreadChatMap(db, user.id);
-    const { dmUnread, pendingRequests } = await getDmSummaryCounts(db, user.id);
+      `,
+        user.id
+      ),
+      db.get("SELECT COUNT(*) AS c FROM notifications WHERE user_id = ? AND read_at IS NULL", user.id),
+      getBandUnreadChatMap(db, user.id),
+      getDmSummaryCounts(db, user.id),
+    ]);
+    const items = rawItems.map((n) => ({
+      id: n.id,
+      kind: n.kind,
+      bandId: n.band_id,
+      bandName: n.band_name || null,
+      actorId: n.actor_id,
+      actorName: n.actor_name || null,
+      title: n.title,
+      body: n.body,
+      link: n.link,
+      readAt: n.read_at,
+      createdAt: n.created_at,
+    }));
     return sendJson(res, 200, {
       notifications: items,
-      unreadCount,
+      unreadCount: unreadRow.c,
       bandUnread,
-      dmUnread,
-      pendingRequests,
+      dmUnread: dmSummary.dmUnread,
+      pendingRequests: dmSummary.pendingRequests,
     });
   }
 
@@ -1418,8 +1450,10 @@ async function handleApi(db, req, res, method, pathname, query) {
   // --- DASHBOARD ---
   if (method === "GET" && pathname === "/api/dashboard") {
     const { user } = await requireAuth(db, req);
-    const unreadMap = await getBandUnreadChatMap(db, user.id);
-    const bands = (await db.all(
+    const nowIso = new Date().toISOString();
+    const [unreadMap, bandRows, unreadNotifRow, upcomingRows] = await Promise.all([
+      getBandUnreadChatMap(db, user.id),
+      db.all(
         `
         SELECT b.*, bm.role,
                (SELECT COUNT(*) FROM band_memberships m WHERE m.band_id = b.id AND m.status = 'active') AS member_count,
@@ -1428,14 +1462,11 @@ async function handleApi(db, req, res, method, pathname, query) {
         JOIN bands b ON b.id = bm.band_id
         WHERE bm.user_id = ? AND bm.status = 'active'
         ORDER BY b.updated_at DESC
-      `
-      , user.id))
-      .map((r) => ({ ...serializeBand(r), songCount: r.song_count, unreadCount: unreadMap[r.id] || 0 }));
-
-    const unreadNotifications = (await db.get("SELECT COUNT(*) AS c FROM notifications WHERE user_id = ? AND read_at IS NULL", user.id)).c;
-
-    const nowIso = new Date().toISOString();
-    const upcomingRows = await db.all(
+      `,
+        user.id
+      ),
+      db.get("SELECT COUNT(*) AS c FROM notifications WHERE user_id = ? AND read_at IS NULL", user.id),
+      db.all(
         `
         SELECT r.*, b.name AS band_name,
                COALESCE(a.response, 'pending') AS my_response
@@ -1446,8 +1477,12 @@ async function handleApi(db, req, res, method, pathname, query) {
         WHERE r.status = 'scheduled' AND r.starts_at >= ?
         ORDER BY r.starts_at ASC
         LIMIT 8
-      `
-      , user.id, user.id, nowIso);
+      `,
+        user.id, user.id, nowIso
+      ),
+    ]);
+    const bands = bandRows.map((r) => ({ ...serializeBand(r), songCount: r.song_count, unreadCount: unreadMap[r.id] || 0 }));
+    const unreadNotifications = unreadNotifRow.c;
 
     const upcomingRehearsals = upcomingRows.map((r) => ({
       id: r.id,
@@ -1471,8 +1506,9 @@ async function handleApi(db, req, res, method, pathname, query) {
   // --- BANDS ---
   if (method === "GET" && pathname === "/api/bands") {
     const { user } = await requireAuth(db, req);
-    const unreadMap = await getBandUnreadChatMap(db, user.id);
-    const bands = (await db.all(
+    const [unreadMap, bandRows] = await Promise.all([
+      getBandUnreadChatMap(db, user.id),
+      db.all(
         `
         SELECT b.*, bm.role,
                (SELECT COUNT(*) FROM band_memberships m WHERE m.band_id = b.id AND m.status = 'active') AS member_count,
@@ -1481,11 +1517,11 @@ async function handleApi(db, req, res, method, pathname, query) {
         JOIN bands b ON b.id = bm.band_id
         WHERE bm.user_id = ? AND bm.status = 'active'
         ORDER BY b.updated_at DESC
-      `
-      , user.id))
-      .map((r) => ({ ...serializeBand(r), songCount: r.song_count, unreadCount: unreadMap[r.id] || 0 }));
-
-    const unreadNotifications = (await db.get("SELECT COUNT(*) AS c FROM notifications WHERE user_id = ? AND read_at IS NULL", user.id)).c;
+      `,
+        user.id
+      ),
+    ]);
+    const bands = bandRows.map((r) => ({ ...serializeBand(r), songCount: r.song_count, unreadCount: unreadMap[r.id] || 0 }));
     return sendJson(res, 200, { bands });
   }
 
@@ -1531,7 +1567,8 @@ async function handleApi(db, req, res, method, pathname, query) {
     const { user } = await requireAuth(db, req);
     const { band, membership } = await requireBandMember(db, user.id, params.bandId);
 
-    const members = (await db.all(
+    const [memberRows, songRows, rehearsalRows, linkRows, attendanceRows, invRows, unreadChatRow] = await Promise.all([
+      db.all(
         `
         SELECT u.id, u.display_name, u.bio, u.instruments, u.genres, u.experience_level, u.location,
                bm.role, bm.joined_at
@@ -1541,49 +1578,123 @@ async function handleApi(db, req, res, method, pathname, query) {
         ORDER BY
           CASE bm.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END,
           u.display_name ASC
-      `
-      , band.id))
-      .map((m) => ({
-        userId: m.id,
-        displayName: m.display_name,
-        bio: m.bio,
-        instruments: JSON.parse(m.instruments || "[]"),
-        genres: JSON.parse(m.genres || "[]"),
-        experienceLevel: m.experience_level,
-        location: m.location,
-        role: m.role,
-        joinedAt: m.joined_at,
-      }));
+      `,
+        band.id
+      ),
+      db.all("SELECT * FROM songs WHERE band_id = ? ORDER BY updated_at DESC, title ASC", band.id),
+      db.all("SELECT * FROM rehearsals WHERE band_id = ? ORDER BY starts_at ASC", band.id),
+      db.all(
+        `
+        SELECT rs.rehearsal_id, rs.song_id
+        FROM rehearsal_songs rs
+        JOIN rehearsals r ON r.id = rs.rehearsal_id
+        WHERE r.band_id = ?
+      `,
+        band.id
+      ),
+      db.all(
+        `
+        SELECT a.rehearsal_id, a.user_id, a.response, a.updated_at
+        FROM attendance a
+        JOIN rehearsals r ON r.id = a.rehearsal_id
+        WHERE r.band_id = ?
+      `,
+        band.id
+      ),
+      isAdminRole(membership.role)
+        ? db.all("SELECT * FROM invitations WHERE band_id = ? ORDER BY created_at DESC LIMIT 20", band.id)
+        : Promise.resolve([]),
+      db.get(
+        "SELECT COUNT(*) AS c FROM notifications WHERE user_id = ? AND band_id = ? AND read_at IS NULL AND kind IN ('message', 'band_update')",
+        user.id, band.id
+      ),
+    ]);
 
-    const songs = (await db.all("SELECT * FROM songs WHERE band_id = ? ORDER BY updated_at DESC, title ASC", band.id))
-      .map(serializeSong);
+    const members = memberRows.map((m) => ({
+      userId: m.id,
+      displayName: m.display_name,
+      bio: m.bio,
+      instruments: JSON.parse(m.instruments || "[]"),
+      genres: JSON.parse(m.genres || "[]"),
+      experienceLevel: m.experience_level,
+      location: m.location,
+      role: m.role,
+      joinedAt: m.joined_at,
+    }));
 
-    const rehearsals = await Promise.all(
-      (await db.all("SELECT * FROM rehearsals WHERE band_id = ? ORDER BY starts_at ASC", band.id))
-        .map((r) => buildRehearsalPayload(db, r, user.id))
-    );
+    const songs = songRows.map(serializeSong);
+    const songsById = new Map(songs.map((s) => [s.id, s]));
 
-    let invitations = [];
-    if (isAdminRole(membership.role)) {
-      invitations = (await db.all("SELECT * FROM invitations WHERE band_id = ? ORDER BY created_at DESC LIMIT 20", band.id))
-        .map((inv) => {
-          const st = getInvitationState(inv);
-          return {
-            id: inv.id,
-            code: inv.code,
-            expiresAt: inv.expires_at,
-            revokedAt: inv.revoked_at,
-            usedCount: inv.used_count,
-            maxUses: inv.max_uses,
-            createdAt: inv.created_at,
-            valid: st.valid,
-          };
-        });
+    const songIdsByRehearsal = new Map();
+    for (const l of linkRows) {
+      if (!songIdsByRehearsal.has(l.rehearsal_id)) songIdsByRehearsal.set(l.rehearsal_id, []);
+      songIdsByRehearsal.get(l.rehearsal_id).push(l.song_id);
     }
 
-    const unreadChatCount = (await db.get(
-        "SELECT COUNT(*) AS c FROM notifications WHERE user_id = ? AND band_id = ? AND read_at IS NULL AND kind IN ('message', 'band_update')"
-      , user.id, band.id)).c;
+    const attByRehearsalUser = new Map();
+    for (const a of attendanceRows) {
+      attByRehearsalUser.set(`${a.rehearsal_id}:${a.user_id}`, a);
+    }
+
+    const rehearsals = rehearsalRows.map((r) => {
+      const linkedSongs = (songIdsByRehearsal.get(r.id) || [])
+        .map((sid) => songsById.get(sid))
+        .filter(Boolean)
+        .sort((a, b) => a.title.localeCompare(b.title));
+
+      const totals = { attending: 0, unavailable: 0, pending: 0 };
+      let myResponse = "pending";
+      const responses = members.map((m) => {
+        const a = attByRehearsalUser.get(`${r.id}:${m.userId}`);
+        const resp = a?.response || "pending";
+        if (resp === "attending") totals.attending += 1;
+        else if (resp === "unavailable") totals.unavailable += 1;
+        else totals.pending += 1;
+        if (m.userId === user.id) myResponse = resp;
+        return {
+          userId: m.userId,
+          displayName: m.displayName,
+          role: m.role,
+          instruments: m.instruments,
+          response: resp,
+          respondedAt: a?.updated_at || null,
+        };
+      });
+
+      return {
+        id: r.id,
+        bandId: r.band_id,
+        title: r.title,
+        startsAt: r.starts_at,
+        endsAt: r.ends_at,
+        location: r.location,
+        notes: r.notes,
+        status: r.status,
+        createdBy: r.created_by,
+        createdAt: r.created_at,
+        updatedAt: r.updated_at,
+        songs: linkedSongs,
+        myResponse,
+        totals,
+        responses,
+      };
+    });
+
+    const invitations = invRows.map((inv) => {
+      const st = getInvitationState(inv);
+      return {
+        id: inv.id,
+        code: inv.code,
+        expiresAt: inv.expires_at,
+        revokedAt: inv.revoked_at,
+        usedCount: inv.used_count,
+        maxUses: inv.max_uses,
+        createdAt: inv.created_at,
+        valid: st.valid,
+      };
+    });
+
+    const unreadChatCount = unreadChatRow.c;
 
     return sendJson(res, 200, {
       band: serializeBand(band, membership.role, members.length),

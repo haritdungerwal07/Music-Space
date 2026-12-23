@@ -1554,48 +1554,62 @@ function updateChatTabBadge() {
 
 function startLivePolling() {
   if (state.pollTimer) return;
+  let pollInFlight = false;
   state.pollTimer = setInterval(async () => {
-    if (!state.user || document.visibilityState === "hidden") return;
-    await refreshNotifications(true);
-    // Live-refresh messages if user is actively viewing a band's Chat tab
-    if (
-      state.bandData?.band?.id &&
-      state.activeTab === "chat" &&
-      window.location.pathname.startsWith("/bands/")
-    ) {
-      try {
-        const data = await api(`/api/bands/${encodeURIComponent(state.bandData.band.id)}/messages?markRead=1`);
-        const next = data.messages || [];
-        if (next.length !== state.chatMessages.length) {
-          state.chatMessages = next;
-          const stream = document.getElementById("chat-stream");
-          if (stream) {
-            stream.innerHTML = renderChatMessagesHtml(next);
-            stream.scrollTop = stream.scrollHeight;
+    if (!state.user || document.visibilityState === "hidden" || pollInFlight) return;
+    pollInFlight = true;
+    try {
+      await refreshNotifications(true);
+      // Live-refresh messages if user is actively viewing a band's Chat tab
+      if (
+        state.bandData?.band?.id &&
+        state.activeTab === "chat" &&
+        window.location.pathname.startsWith("/bands/")
+      ) {
+        try {
+          const bandId = state.bandData.band.id;
+          const hasUnread = Number(state.bandUnread?.[bandId] || 0) > 0;
+          const data = await api(
+            `/api/bands/${encodeURIComponent(bandId)}/messages${hasUnread ? "?markRead=1" : ""}`
+          );
+          const next = data.messages || [];
+          if (next.length !== state.chatMessages.length) {
+            state.chatMessages = next;
+            const stream = document.getElementById("chat-stream");
+            if (stream) {
+              stream.innerHTML = renderChatMessagesHtml(next);
+              stream.scrollTop = stream.scrollHeight;
+            }
           }
-        }
-      } catch {}
-    }
-    // Live-refresh active DM conversation if viewing /messages
-    if (
-      window.location.pathname === "/messages" &&
-      state.messagesTab === "conversations" &&
-      state.activeDmPeerId
-    ) {
-      try {
-        const data = await api(`/api/direct-messages/${encodeURIComponent(state.activeDmPeerId)}?markRead=1`);
-        const next = data.messages || [];
-        if (next.length !== state.activeDmMessages.length) {
-          state.activeDmMessages = next;
-          const stream = document.getElementById("dm-stream");
-          if (stream) {
-            stream.innerHTML = renderDirectMessagesHtml(next);
-            stream.scrollTop = stream.scrollHeight;
+        } catch {}
+      }
+      // Live-refresh active DM conversation if viewing /messages
+      if (
+        window.location.pathname === "/messages" &&
+        state.messagesTab === "conversations" &&
+        state.activeDmPeerId &&
+        state.dmChatOpen
+      ) {
+        try {
+          const hasUnread = Number(state.dmUnread || 0) > 0;
+          const data = await api(
+            `/api/direct-messages/${encodeURIComponent(state.activeDmPeerId)}${hasUnread ? "?markRead=1" : ""}`
+          );
+          const next = data.messages || [];
+          if (next.length !== state.activeDmMessages.length) {
+            state.activeDmMessages = next;
+            const stream = document.getElementById("dm-stream");
+            if (stream) {
+              stream.innerHTML = renderDirectMessagesHtml(next);
+              stream.scrollTop = stream.scrollHeight;
+            }
           }
-        }
-      } catch {}
+        } catch {}
+      }
+    } finally {
+      pollInFlight = false;
     }
-  }, 5000);
+  }, 8000);
 }
 
 function stopLivePolling() {
