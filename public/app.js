@@ -1589,9 +1589,6 @@ function renderLanding() {
           <a class="btn btn--primary btn--lg" href="/register" data-nav>Create free account</a>
           <a class="btn btn--secondary btn--lg" href="/login" data-nav>Sign in</a>
         </div>
-        <p class="demo-hint">
-          Try the sample band <strong>Static Bloom</strong>: <code>demo@musicspace.local</code> / <code>musicspace123</code>
-        </p>
       </section>
 
       <section class="grid-4" aria-label="Core capabilities">
@@ -1659,14 +1656,6 @@ function renderAuth(mode) {
             </button>
           </form>
 
-          ${
-            !isReg
-              ? `<button class="btn btn--secondary btn--sm" id="fill-demo" type="button" style="width:100%;margin-top:12px;">
-                  Fill demo account (Static Bloom)
-                </button>`
-              : ""
-          }
-
           <p class="page-subtitle" style="text-align:center;margin-top:18px;">
             ${
               isReg
@@ -1678,13 +1667,6 @@ function renderAuth(mode) {
       </div>
     </div>
   `;
-
-  if (!isReg) {
-    document.getElementById("fill-demo").onclick = () => {
-      document.getElementById("auth-email").value = "demo@musicspace.local";
-      document.getElementById("auth-password").value = "musicspace123";
-    };
-  }
 
   const form = document.getElementById("auth-form");
   form.onsubmit = async (e) => {
@@ -2014,7 +1996,7 @@ function openJoinBandModal() {
       <form id="jb-form" class="stack">
         <div class="field">
           <label class="label" for="jb-code">Invitation code or link</label>
-          <input class="input" id="jb-code" name="code" placeholder="e.g. STATIC-BLOOM-DEMO" required />
+          <input class="input" id="jb-code" name="code" placeholder="Paste invite code or link" required />
         </div>
         <div class="row" style="justify-content:flex-end;">
           <button class="btn btn--secondary" type="button" id="jb-cancel">Cancel</button>
