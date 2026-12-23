@@ -189,3 +189,32 @@ CREATE TABLE IF NOT EXISTS notifications (
   FOREIGN KEY (band_id) REFERENCES bands(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_notifications_user_unread ON notifications(user_id, read_at, created_at);
+
+-- Lock down Supabase Data API (PostgREST) by default:
+-- MusicSpace's Node.js backend connects directly over Postgres (DATABASE_URL),
+-- so enabling RLS with no public policies blocks direct anon/authenticated REST access
+-- to sensitive tables (users, sessions, direct_messages, etc.).
+ALTER TABLE users ENABLE ROW LEVEL SECURITY;
+ALTER TABLE sessions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE bands ENABLE ROW LEVEL SECURITY;
+ALTER TABLE band_memberships ENABLE ROW LEVEL SECURITY;
+ALTER TABLE invitations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE songs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE rehearsals ENABLE ROW LEVEL SECURITY;
+ALTER TABLE rehearsal_songs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE attendance ENABLE ROW LEVEL SECURITY;
+ALTER TABLE follows ENABLE ROW LEVEL SECURITY;
+ALTER TABLE direct_messages ENABLE ROW LEVEL SECURITY;
+ALTER TABLE band_messages ENABLE ROW LEVEL SECURITY;
+ALTER TABLE notifications ENABLE ROW LEVEL SECURITY;
+
+-- Covering indexes for foreign keys (matches Supabase performance advisors)
+CREATE INDEX IF NOT EXISTS idx_attendance_user ON attendance(user_id);
+CREATE INDEX IF NOT EXISTS idx_band_messages_sender ON band_messages(sender_id);
+CREATE INDEX IF NOT EXISTS idx_bands_created_by ON bands(created_by);
+CREATE INDEX IF NOT EXISTS idx_invitations_created_by ON invitations(created_by);
+CREATE INDEX IF NOT EXISTS idx_notifications_actor ON notifications(actor_id);
+CREATE INDEX IF NOT EXISTS idx_notifications_band ON notifications(band_id);
+CREATE INDEX IF NOT EXISTS idx_rehearsal_songs_song ON rehearsal_songs(song_id);
+CREATE INDEX IF NOT EXISTS idx_rehearsals_created_by ON rehearsals(created_by);
+CREATE INDEX IF NOT EXISTS idx_songs_created_by ON songs(created_by);
