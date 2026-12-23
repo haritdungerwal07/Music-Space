@@ -1,6 +1,7 @@
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
+import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 import {
   SESSION_COOKIE,
@@ -48,17 +49,35 @@ const MIME_TYPES = {
   ".woff2": "font/woff2",
 };
 
+const COMPRESSIBLE_EXTS = new Set([".html", ".css", ".js", ".mjs", ".json", ".webmanifest", ".svg"]);
+const STATIC_CACHE = new Map(); // filepath -> { mtimeMs, etag, raw, gz }
+
 function sendJson(res, status, data, headers = {}) {
   const payload = JSON.stringify(data);
-  res.writeHead(status, {
+  const req = res.req;
+  const acceptGz = String(req?.headers?.["accept-encoding"] || "").includes("gzip");
+  const baseHeaders = {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
     "Referrer-Policy": "same-origin",
+    Vary: "Accept-Encoding",
     ...headers,
-  });
-  res.end(payload);
+  };
+  if (acceptGz && payload.length >= 1024) {
+    const gz = zlib.gzipSync(payload, { level: 5 });
+    res.writeHead(status, {
+      ...baseHeaders,
+      "Content-Encoding": "gzip",
+      "Content-Length": gz.length,
+    });
+    res.end(gz);
+    return;
+  }
+  const buf = Buffer.from(payload, "utf8");
+  res.writeHead(status, { ...baseHeaders, "Content-Length": buf.length });
+  res.end(buf);
 }
 
 async function readJsonBody(req, maxBytes = 1024 * 256) {
@@ -440,11 +459,12 @@ function checkSameOrigin(req) {
   if (method === "GET" || method === "HEAD" || method === "OPTIONS") return;
   const origin = req.headers.origin;
   if (!origin) return;
-  const host = req.headers.host;
-  if (!host) return;
+  const rawHost = req.headers["x-forwarded-host"] || req.headers.host;
+  if (!rawHost) return;
+  const host = String(rawHost).split(",")[0].trim();
   try {
     const o = new URL(origin);
-    if (o.host !== host) {
+    if (o.host !== host && o.host !== req.headers.host) {
       throw new HttpError(403, "Cross-origin request rejected.");
     }
   } catch (e) {
@@ -466,7 +486,7 @@ export function createApp(db) {
         return;
       }
 
-      serveStatic(res, pathname);
+      serveStatic(req, res, pathname);
     } catch (err) {
       if (err instanceof HttpError) {
         sendJson(res, err.status, {
@@ -482,7 +502,7 @@ export function createApp(db) {
   return server;
 }
 
-function serveStatic(res, pathname) {
+function serveStatic(req, res, pathname) {
   // Normalize and prevent directory traversal
   const rel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
   const fullPath = path.resolve(PUBLIC_DIR, rel);
@@ -503,19 +523,60 @@ function serveStatic(res, pathname) {
     target = path.join(PUBLIC_DIR, "index.html");
   }
 
+  const stat = fs.statSync(target);
   const ext = path.extname(target).toLowerCase();
   const mime = MIME_TYPES[ext] || "application/octet-stream";
   const isSw = path.basename(target) === "sw.js";
   const cacheControl =
     ext === ".html" || ext === ".js" || ext === ".css" || ext === ".webmanifest"
       ? "no-cache"
-      : "public, max-age=3600";
-  res.writeHead(200, {
+      : "public, max-age=86400";
+  const etag = `W/"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;
+
+  const headers = {
     "Content-Type": mime,
     "Cache-Control": cacheControl,
+    ETag: etag,
     "X-Content-Type-Options": "nosniff",
     ...(isSw ? { "Service-Worker-Allowed": "/" } : {}),
-  });
+  };
+
+  if (req.headers["if-none-match"] === etag) {
+    res.writeHead(304, headers);
+    res.end();
+    return;
+  }
+
+  // In-memory gzip + raw cache for compressible assets (zero repeated CPU cost)
+  if (COMPRESSIBLE_EXTS.has(ext) && stat.size <= 512 * 1024) {
+    let entry = STATIC_CACHE.get(target);
+    if (!entry || entry.mtimeMs !== stat.mtimeMs) {
+      const raw = fs.readFileSync(target);
+      const gz = raw.length >= 1024 ? zlib.gzipSync(raw, { level: 6 }) : null;
+      entry = { mtimeMs: stat.mtimeMs, etag, raw, gz };
+      STATIC_CACHE.set(target, entry);
+    }
+    const acceptGz = String(req.headers["accept-encoding"] || "").includes("gzip");
+    if (entry.gz && acceptGz) {
+      res.writeHead(200, {
+        ...headers,
+        "Content-Encoding": "gzip",
+        "Content-Length": entry.gz.length,
+        Vary: "Accept-Encoding",
+      });
+      res.end(entry.gz);
+      return;
+    }
+    res.writeHead(200, {
+      ...headers,
+      "Content-Length": entry.raw.length,
+      Vary: "Accept-Encoding",
+    });
+    res.end(entry.raw);
+    return;
+  }
+
+  res.writeHead(200, { ...headers, "Content-Length": stat.size });
   fs.createReadStream(target).pipe(res);
 }
 

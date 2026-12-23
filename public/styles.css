@@ -29,6 +29,20 @@ button, input, select, textarea {
   color: inherit;
 }
 
+button, a, .tab, .seg-btn, .topic-chip, .sync-btn, .lyric-line--synced, .mobile-nav-item, .song-chip-btn, .preview-btn, .play-link, .play-link-sm {
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: rgba(9, 9, 11, 0.08);
+}
+
+.card, .musician-card, .list-row, .online-result-row {
+  contain: layout style;
+}
+
+.lyrics-scroll, .chat-stream, .notif-list, .modal, .song-check-list {
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
+}
+
 button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {
   outline: 2px solid var(--logo);
   outline-offset: 2px;

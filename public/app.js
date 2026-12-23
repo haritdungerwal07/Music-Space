@@ -75,16 +75,19 @@ const playerState = {
 
 function startSyncLoop() {
   stopSyncLoop();
-  const tick = () => {
-    if (activeAudio && !activeAudio.paused) {
+  let lastTick = 0;
+  const tick = (ts) => {
+    if (!activeAudio || activeAudio.paused) {
+      syncRafId = null;
+      return;
+    }
+    // Throttle to ~15fps on mobile for silky scrolling & lower battery usage
+    if (ts - lastTick >= 66) {
+      lastTick = ts;
       playerState.currentTime = activeAudio.currentTime;
       updatePlayerProgress();
     }
-    if (activeAudio && !activeAudio.paused) {
-      syncRafId = requestAnimationFrame(tick);
-    } else {
-      syncRafId = null;
-    }
+    syncRafId = requestAnimationFrame(tick);
   };
   syncRafId = requestAnimationFrame(tick);
 }
@@ -971,7 +974,7 @@ function openSongDetailsModal(song, bandId, admin, rehearsalContext = null) {
     `
       <div class="stack">
         <div class="row" style="gap:14px;align-items:center;margin-top:-6px;">
-          ${song.artworkUrl ? `<img class="album-art album-art--lg" src="${esc(song.artworkUrl)}" alt="" loading="lazy" />` : ""}
+          ${song.artworkUrl ? `<img class="album-art album-art--lg" decoding="async" src="${esc(song.artworkUrl)}" alt="" loading="lazy" />` : ""}
           <div style="min-width:0;">
             ${song.artist ? `<div style="font-size:15px;font-weight:600;color:var(--text);">${esc(song.artist)}</div>` : ""}
             ${song.album ? `<div class="hint" style="margin-top:2px;">Album: ${esc(song.album)}</div>` : ""}
@@ -3229,7 +3232,7 @@ function renderSongsTab(slot, band, songs, admin) {
                 <div class="card" style="padding:16px 18px;">
                   <div class="row-between" style="align-items:flex-start;">
                     <div class="row" style="gap:12px;align-items:flex-start;min-width:0;flex:1;">
-                      ${s.artworkUrl ? `<img class="album-art" src="${esc(s.artworkUrl)}" alt="" loading="lazy" />` : ""}
+                      ${s.artworkUrl ? `<img class="album-art" decoding="async" src="${esc(s.artworkUrl)}" alt="" loading="lazy" />` : ""}
                       <div style="min-width:0;flex:1;">
                         <div class="row" style="gap:8px;">
                           <button class="song-title-btn" data-open-song="${esc(s.id)}" type="button">${esc(s.title)}</button>
@@ -3402,7 +3405,7 @@ function renderOnlineResultCard(t, idx, targetOptionsHtml, showTargetSelect) {
   return `
     <div class="online-result-row">
       <div class="online-result-main">
-        ${t.artworkUrl ? `<img class="album-art" src="${esc(t.artworkUrl)}" alt="" loading="lazy" />` : `<div class="album-art"></div>`}
+        ${t.artworkUrl ? `<img class="album-art" decoding="async" src="${esc(t.artworkUrl)}" alt="" loading="lazy" />` : `<div class="album-art"></div>`}
         <div style="min-width:0;flex:1;">
           <div class="row" style="gap:8px;">
             <strong style="font-size:14.5px;color:var(--logo);">${esc(t.title)}</strong>
@@ -3513,7 +3516,7 @@ function renderRehearsalsTab(slot, band, songs, upcoming, pastOrCancelled, admin
                       (s) => `
                     <div class="online-result-row">
                       <div class="online-result-main">
-                        ${s.artworkUrl ? `<img class="album-art" src="${esc(s.artworkUrl)}" alt="" loading="lazy" />` : ""}
+                        ${s.artworkUrl ? `<img class="album-art" decoding="async" src="${esc(s.artworkUrl)}" alt="" loading="lazy" />` : ""}
                         <div style="min-width:0;flex:1;">
                           <div class="row" style="gap:8px;">
                             <button class="song-title-btn" data-reh-song="${esc(s.id)}" type="button">${esc(s.title)}</button>

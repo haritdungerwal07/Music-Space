@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: musicspace
+    runtime: node
+    plan: free
+    buildCommand: "echo 'Zero build step — pure Node.js'"
+    startCommand: "node --no-warnings src/server.js"
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: HOST
+        value: 0.0.0.0
+      - key: SEED_DEMO
+        value: "true"
