@@ -37,8 +37,53 @@ const state = {
   activeDmPeer: null,
   activeDmMessages: [],
   dmTopic: "general", // "general" | "gig" | "practice"
+  dmChatOpen: false, // WhatsApp-style full chat view on mobile (and toggleable close on desktop)
+  soundEnabled: (() => {
+    try { return localStorage.getItem("ms_sound_enabled") !== "0"; } catch { return true; }
+  })(),
+  notifInitialized: false,
+  seenNotifIds: new Set(),
   pollTimer: null,
 };
+
+// --- NOTIFICATION SOUND (Web Audio API — zero external MP3 needed) ---
+let notifAudioCtx = null;
+function unlockNotifAudio() {
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    if (!notifAudioCtx) notifAudioCtx = new AudioCtx();
+    if (notifAudioCtx.state === "suspended") notifAudioCtx.resume().catch(() => {});
+  } catch {}
+}
+document.addEventListener("pointerdown", unlockNotifAudio, { passive: true });
+document.addEventListener("keydown", unlockNotifAudio, { passive: true });
+
+function playNotificationSound(force = false) {
+  if (!force && !state.soundEnabled) return;
+  try {
+    unlockNotifAudio();
+    if (!notifAudioCtx) return;
+    const now = notifAudioCtx.currentTime;
+    const notes = [
+      { freq: 880, start: 0, dur: 0.14, gain: 0.08 },   // A5
+      { freq: 1174.66, start: 0.11, dur: 0.22, gain: 0.07 }, // D6
+    ];
+    for (const n of notes) {
+      const osc = notifAudioCtx.createOscillator();
+      const g = notifAudioCtx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(n.freq, now + n.start);
+      g.gain.setValueAtTime(0.0001, now + n.start);
+      g.gain.exponentialRampToValueAtTime(n.gain, now + n.start + 0.015);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + n.start + n.dur);
+      osc.connect(g);
+      g.connect(notifAudioCtx.destination);
+      osc.start(now + n.start);
+      osc.stop(now + n.start + n.dur + 0.02);
+    }
+  } catch {}
+}
 
 const appEl = document.getElementById("app");
 const topbarEl = document.getElementById("topbar");
@@ -1293,6 +1338,26 @@ function renderTopbar(pathname) {
     };
   }
 
+  const soundToggle = document.getElementById("notif-sound-toggle");
+  if (soundToggle) {
+    soundToggle.onclick = (e) => {
+      e.stopPropagation();
+      state.soundEnabled = !state.soundEnabled;
+      try { localStorage.setItem("ms_sound_enabled", state.soundEnabled ? "1" : "0"); } catch {}
+      if (state.soundEnabled) playNotificationSound(true);
+      renderTopbar(window.location.pathname);
+    };
+  }
+
+  const testSoundBtn = document.getElementById("notif-sound-test");
+  if (testSoundBtn) {
+    testSoundBtn.onclick = (e) => {
+      e.stopPropagation();
+      playNotificationSound(true);
+      toast("Notification sound played.");
+    };
+  }
+
   topbarEl.querySelectorAll("[data-notif-id]").forEach((btn) => {
     btn.onclick = async (e) => {
       e.stopPropagation();
@@ -1346,6 +1411,15 @@ function renderNotifPanelHtml() {
         <strong style="font-size:13.5px;color:var(--logo);">Notifications${state.unreadCount ? ` (${state.unreadCount})` : ""}</strong>
         ${state.unreadCount ? `<button class="btn btn--ghost btn--sm" id="notif-mark-all" type="button">Mark all read</button>` : ""}
       </div>
+      <div class="notif-sound-bar">
+        <span>${state.soundEnabled ? "Notification sound: ON" : "Notification sound: OFF"}</span>
+        <div class="row" style="gap:6px;">
+          <button class="btn btn--secondary btn--sm" id="notif-sound-test" type="button" style="height:24px;padding:0 8px;font-size:11.5px;">Test</button>
+          <button class="btn ${state.soundEnabled ? "btn--primary" : "btn--secondary"} btn--sm" id="notif-sound-toggle" type="button" style="height:24px;padding:0 8px;font-size:11.5px;">
+            ${state.soundEnabled ? "Mute" : "Unmute"}
+          </button>
+        </div>
+      </div>
       <div class="notif-list">
         ${
           state.notifications.length === 0
@@ -1382,7 +1456,25 @@ async function refreshNotifications(updateDom = true) {
   if (!state.user) return;
   try {
     const data = await api("/api/notifications");
-    state.notifications = data.notifications || [];
+    const incomingList = data.notifications || [];
+
+    // Detect brand-new unread notifications after initial load → chime + toast!
+    if (!state.notifInitialized) {
+      state.seenNotifIds = new Set(incomingList.map((n) => n.id));
+      state.notifInitialized = true;
+    } else {
+      const freshUnread = incomingList.filter(
+        (n) => !n.readAt && !state.seenNotifIds.has(n.id)
+      );
+      for (const n of incomingList) state.seenNotifIds.add(n.id);
+      if (freshUnread.length > 0) {
+        playNotificationSound(false);
+        const top = freshUnread[0];
+        toast(top.title + (top.body ? ` — ${top.body.slice(0, 60)}` : ""));
+      }
+    }
+
+    state.notifications = incomingList;
     state.unreadCount = data.unreadCount || 0;
     state.bandUnread = data.bandUnread || {};
     state.dmUnread = data.dmUnread || 0;
@@ -1557,6 +1649,10 @@ async function renderRoute() {
   // Protected routes
   if (!state.user) {
     return navigate("/login", true);
+  }
+
+  if (pathname !== "/messages") {
+    document.body.classList.remove("dm-fullscreen");
   }
 
   if (pathname === "/dashboard") return renderDashboard();
@@ -2564,11 +2660,18 @@ async function renderMessages(requestedTab = null, requestedUserId = null) {
 
     if (requestedUserId) {
       state.activeDmPeerId = requestedUserId;
-    } else if (
-      !state.activeDmPeerId ||
-      !state.dmConversations.some((c) => c.peer.id === state.activeDmPeerId)
-    ) {
-      state.activeDmPeerId = state.dmConversations[0]?.peer?.id || "";
+      state.dmChatOpen = true;
+    } else if (window.innerWidth > 780) {
+      if (
+        !state.activeDmPeerId ||
+        !state.dmConversations.some((c) => c.peer.id === state.activeDmPeerId)
+      ) {
+        state.activeDmPeerId = state.dmConversations[0]?.peer?.id || "";
+      }
+      state.dmChatOpen = Boolean(state.activeDmPeerId);
+    } else {
+      // On mobile, stay on the clean conversation list unless user taps a chat
+      state.dmChatOpen = false;
     }
 
     if (state.messagesTab === "conversations" && state.activeDmPeerId) {
@@ -2769,13 +2872,16 @@ function paintConversationsTab(slot) {
   }
 
   const peer = state.activeDmPeer;
+  const chatOpen = Boolean(peer && state.dmChatOpen);
+  document.body.classList.toggle("dm-fullscreen", chatOpen && window.innerWidth <= 780);
+
   slot.innerHTML = `
-    <div class="dm-layout">
+    <div class="dm-layout ${chatOpen ? "dm-chat-open" : ""}">
       <aside class="dm-sidebar" aria-label="Connected musicians">
         ${state.dmConversations
           .map(
             (c) => `
-          <button class="dm-peer-item ${c.peer.id === state.activeDmPeerId ? "active" : ""}" type="button" data-dm-peer="${esc(c.peer.id)}">
+          <button class="dm-peer-item ${c.peer.id === state.activeDmPeerId && chatOpen ? "active" : ""}" type="button" data-dm-peer="${esc(c.peer.id)}">
             <div class="avatar avatar--sm">${esc(initials(c.peer.displayName))}</div>
             <div style="min-width:0;flex:1;">
               <div class="row-between" style="gap:6px;">
@@ -2794,16 +2900,20 @@ function paintConversationsTab(slot) {
 
       <div class="chat-card">
         ${
-          peer
-            ? `<div class="row-between" style="padding:12px 16px;border-bottom:1px solid var(--border);background:var(--surface);">
-                <div class="row" style="gap:10px;">
+          chatOpen && peer
+            ? `<div class="row-between" style="padding:11px 14px;border-bottom:1px solid var(--border);background:var(--surface);flex-wrap:nowrap;">
+                <div class="row" style="gap:10px;min-width:0;flex:1;flex-wrap:nowrap;">
+                  <button class="chat-back-btn" id="dm-back-btn" type="button" aria-label="Exit chat" title="Back to chats">←</button>
                   <div class="avatar avatar--sm">${esc(initials(peer.displayName))}</div>
-                  <div>
-                    <strong style="color:var(--logo);">${esc(peer.displayName)}</strong>
-                    <div class="hint">${[peer.instruments.slice(0, 3).join(", "), peer.genres.slice(0, 2).join(", ")].filter(Boolean).map(esc).join(" · ") || "Connected musician"}</div>
+                  <div style="min-width:0;">
+                    <strong style="color:var(--logo);display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(peer.displayName)}</strong>
+                    <div class="hint" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${[peer.instruments.slice(0, 3).join(", "), peer.genres.slice(0, 2).join(", ")].filter(Boolean).map(esc).join(" · ") || "Connected musician"}</div>
                   </div>
                 </div>
-                <button class="btn btn--secondary btn--sm" id="dm-view-profile" type="button">View profile</button>
+                <div class="row" style="gap:6px;flex-shrink:0;">
+                  <button class="btn btn--secondary btn--sm" id="dm-view-profile" type="button">Profile</button>
+                  <button class="chat-close-btn" id="dm-close-btn" type="button" aria-label="Close chat" title="Exit chat">✕</button>
+                </div>
               </div>
               <div class="chat-stream" id="dm-stream" aria-live="polite">
                 ${renderDirectMessagesHtml(state.activeDmMessages)}
@@ -2825,15 +2935,34 @@ function paintConversationsTab(slot) {
                 <input class="input" id="dm-input" placeholder="Message ${esc(peer.displayName)} about ${state.dmTopic === "gig" ? "a gig or performance" : state.dmTopic === "practice" ? "practice" : "collaborating"}..." maxlength="2000" autocomplete="off" required />
                 <button class="btn btn--primary" id="dm-send" type="submit">Send</button>
               </form>`
-            : `<div class="hint" style="padding:40px;text-align:center;">Select a connected musician to start messaging.</div>`
+            : `<div class="hint" style="padding:48px 24px;text-align:center;">Select a connected musician from the list to start chatting.</div>`
         }
       </div>
     </div>
   `;
 
   slot.querySelectorAll("[data-dm-peer]").forEach((btn) => {
-    btn.onclick = () => renderMessages("conversations", btn.dataset.dmPeer);
+    btn.onclick = () => {
+      state.dmChatOpen = true;
+      renderMessages("conversations", btn.dataset.dmPeer);
+    };
   });
+
+  const exitChat = () => {
+    state.dmChatOpen = false;
+    state.activeDmPeerId = "";
+    state.activeDmPeer = null;
+    state.activeDmMessages = [];
+    document.body.classList.remove("dm-fullscreen");
+    if (window.location.search.includes("user=")) {
+      history.replaceState({}, "", "/messages");
+    }
+    paintConversationsTab(slot);
+  };
+  const backBtn = slot.querySelector("#dm-back-btn");
+  if (backBtn) backBtn.onclick = exitChat;
+  const closeBtn = slot.querySelector("#dm-close-btn");
+  if (closeBtn) closeBtn.onclick = exitChat;
 
   const stream = slot.querySelector("#dm-stream");
   if (stream) stream.scrollTop = stream.scrollHeight;
@@ -3039,9 +3168,12 @@ async function renderChatTab(slot, band, members) {
   slot.innerHTML = `
     <div class="stack">
       <div class="row-between">
-        <div>
-          <h2 class="section-heading" style="margin:0;">${esc(band.name)} team chat</h2>
-          <div class="hint">${members.length} member(s) receive notifications for messages, new songs, rehearsals, and joins.</div>
+        <div class="row" style="gap:10px;">
+          <button class="btn btn--secondary btn--sm" id="chat-exit-btn" type="button" title="Exit team chat">← Back</button>
+          <div>
+            <h2 class="section-heading" style="margin:0;">${esc(band.name)} team chat</h2>
+            <div class="hint">${members.length} member(s) get alerts &amp; sound for messages and band updates.</div>
+          </div>
         </div>
         <button class="btn btn--secondary btn--sm" id="chat-refresh-btn" type="button">Refresh</button>
       </div>
@@ -3061,6 +3193,10 @@ async function renderChatTab(slot, band, members) {
   const stream = slot.querySelector("#chat-stream");
   stream.scrollTop = stream.scrollHeight;
 
+  slot.querySelector("#chat-exit-btn").onclick = () => {
+    state.activeTab = "overview";
+    paintBandWorkspace();
+  };
   slot.querySelector("#chat-refresh-btn").onclick = () => renderChatTab(slot, band, members);
 
   const form = slot.querySelector("#chat-form");

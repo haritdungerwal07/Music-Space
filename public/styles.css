@@ -1627,6 +1627,106 @@ body.has-player .toast-container {
   font-variant-numeric: tabular-nums;
 }
 
+/* --- WHATSAPP-STYLE CHAT EXIT / FULLSCREEN VIEW --- */
+.chat-back-btn {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--logo);
+  font-size: 17px;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.chat-back-btn:hover {
+  background: var(--muted-bg);
+}
+
+.chat-close-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-secondary);
+  font-size: 14px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.chat-close-btn:hover {
+  background: var(--muted-bg);
+  color: var(--logo);
+  border-color: var(--border-strong);
+}
+
+.notif-sound-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--muted-bg);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+@media (max-width: 780px) {
+  .dm-layout .chat-card {
+    display: none;
+  }
+  .dm-layout.dm-chat-open .dm-sidebar {
+    display: none;
+  }
+  .dm-layout.dm-chat-open .chat-card {
+    display: flex;
+    position: fixed;
+    inset: 0;
+    z-index: 65;
+    background: #FFFFFF;
+    border-radius: 0;
+    border: none;
+    height: 100dvh;
+    width: 100%;
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    animation: chatSlideIn 150ms ease-out;
+  }
+  .dm-layout.dm-chat-open .chat-stream {
+    flex: 1;
+    max-height: none;
+    min-height: 0;
+  }
+  .dm-layout.dm-chat-open .chat-back-btn {
+    display: inline-flex;
+  }
+  .dm-layout.dm-chat-open .chat-close-btn {
+    display: none;
+  }
+  body.dm-fullscreen .mobile-nav,
+  body.dm-fullscreen .footer {
+    display: none !important;
+  }
+  body.dm-fullscreen {
+    overflow: hidden;
+  }
+}
+
+@keyframes chatSlideIn {
+  from { transform: translateX(18px); }
+  to { transform: translateX(0); }
+}
+
 @media (max-width: 640px) {
   .player-dock { padding: 0 8px 8px; }
   .player-bar { gap: 10px; padding: 10px 12px; }
