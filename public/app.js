@@ -916,7 +916,7 @@ function renderInlinePlayLinks(song) {
   const links = getStreamingLinks(song);
   const isPlaying = activePreviewUrl && activePreviewUrl === song.previewUrl;
   return `
-    <div class="row" style="gap:6px;margin-top:8px;">
+    <div class="play-links-row">
       ${
         song.previewUrl
           ? `<button class="preview-btn ${isPlaying ? "playing" : ""}" type="button" data-preview-url="${esc(song.previewUrl)}">${isPlaying ? "■ Stop" : "▶ Preview"}</button>`
@@ -933,7 +933,7 @@ function renderInlinePlayLinks(song) {
       </a>
       ${
         links.customRef
-          ? `<a class="play-link-sm" href="${esc(links.customRef)}" target="_blank" rel="noopener noreferrer">Reference link ↗</a>`
+          ? `<a class="play-link-sm" href="${esc(links.customRef)}" target="_blank" rel="noopener noreferrer">Ref ↗</a>`
           : ""
       }
     </div>
@@ -1206,9 +1206,9 @@ function renderTopbar(pathname) {
   if (!state.user) {
     topbarEl.innerHTML = `
       <div class="topbar-inner">
-        <a class="topbar-brand" href="/" data-nav>
+        <a class="topbar-brand topbar-brand--guest" href="/" data-nav>
           <img class="topbar-icon" src="/assets/icon-dark.png" alt="" />
-          <span class="brand-wordmark brand-wordmark--nav">MusicSpace</span>
+          <img class="logo-wordmark-img logo-wordmark-img--nav" src="/assets/logo-wordmark.png" alt="MusicSpace" />
         </a>
         <nav class="nav-links" aria-label="Primary">
           ${installBtnHtml}
@@ -1235,7 +1235,7 @@ function renderTopbar(pathname) {
     <div class="topbar-inner">
       <a class="topbar-brand" href="/dashboard" data-nav>
         <img class="topbar-icon" src="/assets/icon-dark.png" alt="" />
-        <span class="brand-wordmark brand-wordmark--nav">MusicSpace</span>
+        <img class="logo-wordmark-img logo-wordmark-img--nav" src="/assets/logo-wordmark.png" alt="MusicSpace" />
       </a>
       <nav class="nav-links" aria-label="Primary">
         <a class="nav-link nav-link--desktop ${onDash ? "active" : ""}" href="/dashboard" data-nav>Dashboard</a>
@@ -1579,7 +1579,7 @@ function renderLanding() {
   appEl.innerHTML = `
     <div class="container">
       <section class="hero">
-        <div class="brand-wordmark brand-wordmark--hero">MusicSpace</div>
+        <img class="logo-wordmark-img logo-wordmark-img--hero" src="/assets/logo-wordmark.png" alt="MusicSpace" />
         <div style="margin-top:16px;">${soundwaveHtml()}</div>
         <p class="hero-tagline">
           A calm, focused workspace for musicians and bands. Organise members, shared song charts,
@@ -1628,7 +1628,7 @@ function renderAuth(mode) {
       <div class="auth-wrap">
         <div class="auth-card">
           <div style="text-align:center;margin-bottom:22px;">
-            <div class="brand-wordmark brand-wordmark--auth">MusicSpace</div>
+            <img class="logo-wordmark-img logo-wordmark-img--auth" src="/assets/logo-wordmark.png" alt="MusicSpace" />
             <p class="page-subtitle" style="margin-top:8px;">
               ${isReg ? "Create your musician account" : "Welcome back to your workspace"}
             </p>
@@ -3230,25 +3230,27 @@ function renderSongsTab(slot, band, songs, admin) {
                 .map(
                   (s) => `
                 <div class="card" style="padding:16px 18px;">
-                  <div class="row-between" style="align-items:flex-start;">
-                    <div class="row" style="gap:12px;align-items:flex-start;min-width:0;flex:1;">
-                      ${s.artworkUrl ? `<img class="album-art" decoding="async" src="${esc(s.artworkUrl)}" alt="" loading="lazy" />` : ""}
-                      <div style="min-width:0;flex:1;">
-                        <div class="row" style="gap:8px;">
-                          <button class="song-title-btn" data-open-song="${esc(s.id)}" type="button">${esc(s.title)}</button>
-                          ${s.artist ? `<span class="hint">by ${esc(s.artist)}</span>` : ""}
+                  <div class="song-card-layout">
+                    <div class="song-card-main">
+                      <div class="song-card-body">
+                        ${s.artworkUrl ? `<img class="album-art" decoding="async" src="${esc(s.artworkUrl)}" alt="" loading="lazy" />` : ""}
+                        <div style="min-width:0;flex:1;">
+                          <div class="row" style="gap:8px;">
+                            <button class="song-title-btn" data-open-song="${esc(s.id)}" type="button">${esc(s.title)}</button>
+                            ${s.artist ? `<span class="hint">by ${esc(s.artist)}</span>` : ""}
+                          </div>
+                          <div class="row" style="gap:6px;margin-top:8px;">
+                            ${s.key ? `<span class="badge badge--outline">Key: ${esc(s.key)}</span>` : ""}
+                            ${s.bpm ? `<span class="badge badge--outline">${s.bpm} BPM</span>` : ""}
+                            ${s.genre ? `<span class="badge">${esc(s.genre)}</span>` : ""}
+                            ${s.difficulty ? `<span class="badge badge--dashed">${esc(s.difficulty)}</span>` : ""}
+                          </div>
+                          ${s.notes ? `<p class="page-subtitle" style="margin:8px 0 0;font-size:13px;">${esc(s.notes)}</p>` : ""}
                         </div>
-                        <div class="row" style="gap:6px;margin-top:8px;">
-                          ${s.key ? `<span class="badge badge--outline">Key: ${esc(s.key)}</span>` : ""}
-                          ${s.bpm ? `<span class="badge badge--outline">${s.bpm} BPM</span>` : ""}
-                          ${s.genre ? `<span class="badge">${esc(s.genre)}</span>` : ""}
-                          ${s.difficulty ? `<span class="badge badge--dashed">${esc(s.difficulty)}</span>` : ""}
-                        </div>
-                        ${s.notes ? `<p class="page-subtitle" style="margin:8px 0 0;font-size:13px;">${esc(s.notes)}</p>` : ""}
-                        ${renderInlinePlayLinks(s)}
                       </div>
+                      ${renderInlinePlayLinks(s)}
                     </div>
-                    <div class="row">
+                    <div class="song-card-actions">
                       <button class="btn btn--secondary btn--sm" data-open-song="${esc(s.id)}" type="button">Details</button>
                       <button class="btn btn--secondary btn--sm" data-edit-song="${esc(s.id)}" type="button">Edit</button>
                       ${admin ? `<button class="btn btn--danger btn--sm" data-del-song="${esc(s.id)}" type="button">Delete</button>` : ""}
@@ -3416,7 +3418,7 @@ function renderOnlineResultCard(t, idx, targetOptionsHtml, showTargetSelect) {
             ${t.genre ? `<span class="badge badge--outline">${esc(t.genre)}</span>` : ""}
             ${dur ? `<span class="badge badge--dashed">${esc(dur)}</span>` : ""}
           </div>
-          <div class="row" style="gap:6px;margin-top:8px;">
+          <div class="play-links-row">
             ${
               t.previewUrl
                 ? `<button class="preview-btn ${isPlaying ? "playing" : ""}" type="button" data-preview-url="${esc(t.previewUrl)}">${isPlaying ? "■ Stop" : "▶ Preview"}</button>`

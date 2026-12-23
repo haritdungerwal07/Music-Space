@@ -1,4 +1,4 @@
-const CACHE_NAME = "musicspace-shell-v3";
+const CACHE_NAME = "musicspace-shell-v4";
 const SHELL_ASSETS = [
   "/",
   "/index.html",
@@ -6,6 +6,7 @@ const SHELL_ASSETS = [
   "/styles.css",
   "/app.js",
   "/manifest.webmanifest",
+  "/assets/logo-wordmark.png",
   "/assets/icon-dark.png",
   "/assets/icon-192.png",
   "/assets/icon-512.png",
